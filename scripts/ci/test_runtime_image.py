@@ -75,19 +75,19 @@ class RuntimeImageTests(unittest.TestCase):
 
     def test_missing_arm_archive_fails_before_tags_are_exported(self):
         self.fixture()
-        next((self.work / "archives").glob("*aarch64*.tar.gz")).unlink()
+        next((self.work / "archives").glob("*AARCH64*.tar.gz")).unlink()
         self.assertNotEqual(self.layout().returncode, 0)
         self.assertNotIn("TAGS=", (self.work / "github-env").read_text())
 
     def test_corrupt_archive_fails_before_tags_are_exported(self):
         self.fixture()
-        next((self.work / "archives").glob("*x86_64*.tar.gz")).write_bytes(b"truncated tar")
+        next((self.work / "archives").glob("*X86_64*.tar.gz")).write_bytes(b"truncated tar")
         self.assertNotEqual(self.layout().returncode, 0)
         self.assertNotIn("TAGS=", (self.work / "github-env").read_text())
 
     def test_missing_binary_fails_before_tags_are_exported(self):
         self.fixture()
-        archive = next((self.work / "archives").glob("*aarch64*.tar.gz"))
+        archive = next((self.work / "archives").glob("*AARCH64*.tar.gz"))
         with tarfile.open(archive, "w:gz"):
             pass
         self.assertNotEqual(self.layout().returncode, 0)
@@ -95,7 +95,7 @@ class RuntimeImageTests(unittest.TestCase):
 
     def test_failed_layout_can_restart_in_a_fresh_runner(self):
         self.fixture()
-        next((self.work / "archives").glob("*aarch64*.tar.gz")).unlink()
+        next((self.work / "archives").glob("*AARCH64*.tar.gz")).unlink()
         self.assertNotEqual(self.layout().returncode, 0)
         # A GitHub job rerun uses a new workspace, not the half-written context.
         with tempfile.TemporaryDirectory(prefix="albedo-image-retry-") as retry:
