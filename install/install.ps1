@@ -1,7 +1,7 @@
 # Install albedo on Windows x64.
 #
 #   irm https://github.com/Sen-Bishal/albedo-core/releases/latest/download/install.ps1 | iex
-#   $env:ALBEDO_VERSION = "v1.1.0-rc.3"; irm .../install.ps1 | iex     # a pre-release
+#   $env:ALBEDO_VERSION = "v1.1.0-rc.4"; irm .../install.ps1 | iex     # a pre-release
 #
 # Downloads the Windows zip from the release, checks it against the release's
 # SHA256SUMS, refuses on any mismatch, puts albedo.exe in
@@ -23,7 +23,7 @@ $base = if ($env:ALBEDO_BASE_URL) { $env:ALBEDO_BASE_URL }
         elseif ($version -eq 'latest') { "$releases/latest/download" }
         else { "$releases/download/$version" }
 $dest = if ($env:ALBEDO_INSTALL) { $env:ALBEDO_INSTALL } else { Join-Path $env:LOCALAPPDATA 'albedo\bin' }
-$target = 'x86_64-pc-windows-msvc'
+$target = 'WNDWS-X86_64'
 
 function Stop-Install([string]$message) {
     Write-Host "albedo install: error: $message" -ForegroundColor Red

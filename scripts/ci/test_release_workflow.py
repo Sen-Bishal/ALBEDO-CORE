@@ -64,8 +64,8 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_linux_architectures_and_smoke_precede_packaging(self):
         job = job_text("build-linux")
-        self.assertIn("x86_64-unknown-linux-gnu", job)
-        self.assertIn("aarch64-unknown-linux-gnu", job)
+        self.assertIn("LNUX-GNU-X86_64", job)
+        self.assertIn("LNUX-GNU-AARCH64", job)
         self.assertIn("SKIP_DOCKER=1 bash scripts/ci/deploy-smoke.sh target/release/albedo",
                       run_block("build-linux", "Serve smoke"))
         self.assertLess(job.index("name: Serve smoke"), job.index("name: Package"))
@@ -85,8 +85,8 @@ class WorkflowContractTests(unittest.TestCase):
         version = re.search(r'^version\s*=\s*"(.+)"', (ROOT / "Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)
         notes = (ROOT / f"release-notes/v{version}.md").read_text(encoding="utf-8")
         self.assertIn("not signed", notes)
-        for target in ("x86_64-pc-windows-msvc.zip", "x64.msi", "x86_64-unknown-linux-gnu.tar.gz",
-                       "aarch64-unknown-linux-gnu.tar.gz"):
+        for target in ("WNDWS-X86_64.zip", "WNDWS-X86_64-INSTALLER.msi", "LNUX-GNU-X86_64.tar.gz",
+                       "LNUX-GNU-AARCH64.tar.gz"):
             self.assertIn(f"albedo-core-{version}-{target}", notes)
 
 
@@ -177,7 +177,7 @@ esac
         completions.mkdir(parents=True)
         for name in ("albedo.bash", "_albedo", "albedo.fish", "_albedo.ps1"):
             (completions / name).write_text(name)
-        for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+        for target in ("LNUX-GNU-X86_64", "LNUX-GNU-AARCH64"):
             with self.subTest(target=target):
                 result = self.run_step("build-linux", "Package", VERSION="1.2.3", TARGET=target)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -203,9 +203,9 @@ esac
         install.mkdir()
         for filename in ("install.sh", "install.ps1"):
             shutil.copyfile(ROOT / "install" / filename, install / filename)
-        targets = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+        targets = ("LNUX-GNU-X86_64", "LNUX-GNU-AARCH64")
         assets = ["albedo-core-1.2.3-" + target + ".tar.gz" for target in targets]
-        assets += ["albedo-core-1.2.3-x86_64-pc-windows-msvc.zip", "albedo-core-1.2.3-x64.msi"]
+        assets += ["albedo-core-1.2.3-WNDWS-X86_64.zip", "albedo-core-1.2.3-WNDWS-X86_64-INSTALLER.msi"]
         for filename in assets:
             payload = filename.encode()
             (dist / filename).write_bytes(payload)
@@ -226,8 +226,8 @@ esac
         self.assertGreaterEqual(len(sums), 6)
         self.assertIn("install.sh", sums)
         self.assertIn("install.ps1", sums)
-        self.assertIn("albedo-core-1.2.3-aarch64-unknown-linux-gnu.tar.gz", sums)
-        self.assertIn("albedo-core-1.2.3-x86_64-unknown-linux-gnu.tar.gz", sums)
+        self.assertIn("albedo-core-1.2.3-LNUX-GNU-AARCH64.tar.gz", sums)
+        self.assertIn("albedo-core-1.2.3-LNUX-GNU-X86_64.tar.gz", sums)
 
     def test_publish_checksums_every_attached_asset_except_itself(self):
         dist, sums = self.publish_fixture()

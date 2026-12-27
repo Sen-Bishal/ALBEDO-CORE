@@ -4,7 +4,7 @@
 
   Built by .github/workflows/release.yml:
 
-    wix build AlBDO.wxs -d Version=1.2.3 -d BinaryPath=path\to\albedo.exe -o albedo-core-1.2.3-x64.msi
+    wix build AlBDO.wxs -d Version=1.2.3 -d BinaryPath=path\to\albedo.exe -o albedo-core-1.2.3-WNDWS-X86_64-INSTALLER.msi
 
   The UpgradeCode identifies this product to Windows for good: every release
   must keep it, or installs stop upgrading in place and pile up side by side.

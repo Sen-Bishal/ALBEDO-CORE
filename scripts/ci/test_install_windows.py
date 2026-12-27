@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "install" / "install.ps1"
 POWERSHELL = shutil.which("powershell")
 CSC = Path(os.environ.get("WINDIR", "C:/Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-ASSET = "albedo-test-x86_64-pc-windows-msvc.zip"
+ASSET = "albedo-test-WNDWS-X86_64.zip"
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
@@ -248,7 +248,7 @@ class WindowsInstallerTests(unittest.TestCase):
     def test_distinct_matching_releases_are_refused(self):
         self.old_install()
         text = (self.web / "SHA256SUMS").read_text()
-        second = "albedo-other-x86_64-pc-windows-msvc.zip"
+        second = "albedo-other-WNDWS-X86_64.zip"
         shutil.copyfile(self.web / ASSET, self.web / second)
         self.sums(text + text.replace(ASSET, second))
         result = self.run_installer()

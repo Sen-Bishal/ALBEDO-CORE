@@ -2,7 +2,7 @@
 # Install albedo on Linux.
 #
 #   curl -fsSL https://github.com/Sen-Bishal/albedo-core/releases/latest/download/install.sh | sh
-#   curl -fsSL .../install.sh | ALBEDO_VERSION=v1.1.0-rc.3 sh     # a pre-release
+#   curl -fsSL .../install.sh | ALBEDO_VERSION=v1.1.0-rc.4 sh     # a pre-release
 #
 # Downloads the archive for this machine from the release, checks it against
 # the release's SHA256SUMS, refuses on any mismatch, and puts `albedo` in
@@ -29,16 +29,16 @@ say() { printf 'albedo install: %s\n' "$*"; }
 die() { printf 'albedo install: error: %s\n' "$*" >&2; exit 1; }
 
 case "$(uname -s)" in
-  Linux) os=unknown-linux-gnu ;;
+  Linux) os=LNUX-GNU ;;
   Darwin) die "there is no macOS build yet; see $REPO_RELEASES" ;;
   *) die "unsupported system $(uname -s); see $REPO_RELEASES" ;;
 esac
 case "$(uname -m)" in
-  x86_64 | amd64) arch=x86_64 ;;
-  arm64 | aarch64) arch=aarch64 ;;
+  x86_64 | amd64) arch=X86_64 ;;
+  arm64 | aarch64) arch=AARCH64 ;;
   *) die "unsupported machine $(uname -m); see $REPO_RELEASES" ;;
 esac
-TARGET="$arch-$os"
+TARGET="$os-$arch"
 
 if command -v curl >/dev/null 2>&1; then
   fetch() { curl -fsSL -o "$2" "$1"; }

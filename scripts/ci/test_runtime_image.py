@@ -28,8 +28,8 @@ class RuntimeImageTests(unittest.TestCase):
         (self.work / "Cargo.toml").write_bytes(
             ('[workspace.package]\nversion = "' + version + '"\n').encode())
         self.payloads = {}
-        for platform, arch in (("amd64", "x86_64"), ("arm64", "aarch64")):
-            name = "albedo-core-" + version + "-" + arch + "-unknown-linux-gnu"
+        for platform, arch in (("amd64", "X86_64"), ("arm64", "AARCH64")):
+            name = "albedo-core-" + version + "-LNUX-GNU-" + arch
             payload = (platform.encode() + b"\0") * size
             self.payloads[platform] = payload
             with tarfile.open(self.work / "archives" / (name + ".tar.gz"), "w:gz") as archive:
@@ -157,8 +157,8 @@ class RuntimeImageContractTests(unittest.TestCase):
     def test_native_linux_targets_and_release_gates(self):
         linux = job_text("build-linux")
         self.assertIn("container: rust:1-bookworm", linux)
-        for target, runner in (("x86_64", "ubuntu-latest"), ("aarch64", "ubuntu-24.04-arm")):
-            self.assertIn("target: " + target + "-unknown-linux-gnu\n            runner: " + runner, linux)
+        for target, runner in (("X86_64", "ubuntu-latest"), ("AARCH64", "ubuntu-24.04-arm")):
+            self.assertIn("target: LNUX-GNU-" + target + "\n            runner: " + runner, linux)
         self.assertLess(linux.index("name: Serve smoke"), linux.index("name: Package"))
         self.assertIn("needs: [build-linux]", job_text("image"))
         self.assertIn("needs: [build-linux, build-windows, image]", job_text("release"))

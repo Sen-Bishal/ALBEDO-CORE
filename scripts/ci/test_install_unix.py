@@ -59,7 +59,7 @@ class UnixInstallerTests(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def archive(self, *, target="x86_64-unknown-linux-gnu", body=None, binary=True):
+    def archive(self, *, target="LNUX-GNU-X86_64", body=None, binary=True):
         name = "albedo-core-1.0.0-" + target + ".tar.gz"
         body = body if body is not None else b'#!/bin/sh\necho "albedo 1.0.0"\n'
         archive = self.host / name
@@ -134,8 +134,8 @@ exec "$REAL_CURL" -fsSL -o "$3" "$LOCAL_SERVER/$(basename "$4")"
 
     def test_supported_platform_selection(self):
         for system, arch, target in [
-            ("Linux", "aarch64", "aarch64-unknown-linux-gnu"),
-            ("Linux", "x86_64", "x86_64-unknown-linux-gnu"),
+            ("Linux", "aarch64", "LNUX-GNU-AARCH64"),
+            ("Linux", "x86_64", "LNUX-GNU-X86_64"),
         ]:
             with self.subTest(target=target):
                 self.archive(target=target)
@@ -170,7 +170,7 @@ exec "$REAL_CURL" -fsSL -o "$3" "$LOCAL_SERVER/$(basename "$4")"
 
     def test_missing_target_preserves_old_binary(self):
         old = self.old_install()
-        self.archive(target="aarch64-unknown-linux-gnu")
+        self.archive(target="LNUX-GNU-AARCH64")
         self.assert_refused(self.install(), old)
 
     def test_missing_archive_preserves_old_binary(self):

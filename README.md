@@ -42,13 +42,13 @@ irm https://github.com/Sen-Bishal/albedo-core/releases/latest/download/install.p
 A pre-release has to be asked for by its tag. Shell:
 
 ```sh
-curl -fsSL https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.3/install.sh | ALBEDO_VERSION=v1.1.0-rc.3 sh
+curl -fsSL https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.4/install.sh | ALBEDO_VERSION=v1.1.0-rc.4 sh
 ```
 
 PowerShell:
 
 ```powershell
-$env:ALBEDO_VERSION = "v1.1.0-rc.3"; irm https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.3/install.ps1 | iex
+$env:ALBEDO_VERSION = "v1.1.0-rc.4"; irm https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.4/install.ps1 | iex
 ```
 
 Or download a file from the
@@ -56,9 +56,9 @@ Or download a file from the
 
 | Platform | File |
 |---|---|
-| Windows x64 | `albedo-core-<version>-x64.msi` (per-user installer, adds `albedo` to `PATH`) or the `.zip` |
-| Linux x64 | `albedo-core-<version>-x86_64-unknown-linux-gnu.tar.gz` (glibc 2.35+: Ubuntu 22.04, Debian 12 or newer) |
-| Linux arm64 | `albedo-core-<version>-aarch64-unknown-linux-gnu.tar.gz` (same glibc floor) |
+| Windows x64 | `albedo-core-<version>-WNDWS-X86_64-INSTALLER.msi` (per-user installer, adds `albedo` to `PATH`) or the `.zip` |
+| Linux x64 | `albedo-core-<version>-LNUX-GNU-X86_64.tar.gz` (glibc 2.35+: Ubuntu 22.04, Debian 12 or newer) |
+| Linux arm64 | `albedo-core-<version>-LNUX-GNU-AARCH64.tar.gz` (same glibc floor) |
 
 There is no macOS build yet.
 

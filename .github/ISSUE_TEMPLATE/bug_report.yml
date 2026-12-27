@@ -11,7 +11,7 @@ body:
     attributes:
       label: Version
       description: Output of `albedo --version`.
-      placeholder: albedo 1.1.0-rc.3
+      placeholder: albedo 1.1.0-rc.4
     validations:
       required: true
   - type: dropdown
