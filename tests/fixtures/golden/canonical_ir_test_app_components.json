@@ -1,0 +1,237 @@
+{
+  "components": [
+    {
+      "effects": {
+        "asynchronous": false,
+        "hooks": false,
+        "io": false,
+        "side_effects": false
+      },
+      "estimated_size_bytes": 350,
+      "export_kind": "default",
+      "id": 1,
+      "legacy_phase": null,
+      "legacy_priority": null,
+      "line_number": 0,
+      "module_path": "tests/fixtures/components/App.jsx",
+      "source_hash": "<normalized>",
+      "symbol": "App"
+    },
+    {
+      "effects": {
+        "asynchronous": false,
+        "hooks": false,
+        "io": false,
+        "side_effects": false
+      },
+      "estimated_size_bytes": 600,
+      "export_kind": "default",
+      "id": 2,
+      "legacy_phase": null,
+      "legacy_priority": null,
+      "line_number": 0,
+      "module_path": "tests/fixtures/components/Button.jsx",
+      "source_hash": "<normalized>",
+      "symbol": "Button"
+    },
+    {
+      "effects": {
+        "asynchronous": false,
+        "hooks": false,
+        "io": false,
+        "side_effects": false
+      },
+      "estimated_size_bytes": 850,
+      "export_kind": "default",
+      "id": 3,
+      "legacy_phase": null,
+      "legacy_priority": null,
+      "line_number": 0,
+      "module_path": "tests/fixtures/components/FeatureCard.jsx",
+      "source_hash": "<normalized>",
+      "symbol": "FeatureCard"
+    },
+    {
+      "effects": {
+        "asynchronous": false,
+        "hooks": false,
+        "io": false,
+        "side_effects": false
+      },
+      "estimated_size_bytes": 700,
+      "export_kind": "default",
+      "id": 4,
+      "legacy_phase": null,
+      "legacy_priority": null,
+      "line_number": 0,
+      "module_path": "tests/fixtures/components/Features.jsx",
+      "source_hash": "<normalized>",
+      "symbol": "Features"
+    },
+    {
+      "effects": {
+        "asynchronous": false,
+        "hooks": false,
+        "io": false,
+        "side_effects": false
+      },
+      "estimated_size_bytes": 600,
+      "export_kind": "default",
+      "id": 5,
+      "legacy_phase": null,
+      "legacy_priority": null,
+      "line_number": 0,
+      "module_path": "tests/fixtures/components/Footer.jsx",
+      "source_hash": "<normalized>",
+      "symbol": "Footer"
+    },
+    {
+      "effects": {
+        "asynchronous": false,
+        "hooks": false,
+        "io": false,
+        "side_effects": false
+      },
+      "estimated_size_bytes": 600,
+      "export_kind": "default",
+      "id": 6,
+      "legacy_phase": null,
+      "legacy_priority": null,
+      "line_number": 0,
+      "module_path": "tests/fixtures/components/Header.jsx",
+      "source_hash": "<normalized>",
+      "symbol": "Header"
+    },
+    {
+      "effects": {
+        "asynchronous": false,
+        "hooks": false,
+        "io": false,
+        "side_effects": false
+      },
+      "estimated_size_bytes": 750,
+      "export_kind": "default",
+      "id": 7,
+      "legacy_phase": null,
+      "legacy_priority": null,
+      "line_number": 0,
+      "module_path": "tests/fixtures/components/HeroImage.jsx",
+      "source_hash": "<normalized>",
+      "symbol": "HeroImage"
+    },
+    {
+      "effects": {
+        "asynchronous": false,
+        "hooks": false,
+        "io": false,
+        "side_effects": false
+      },
+      "estimated_size_bytes": 700,
+      "export_kind": "default",
+      "id": 8,
+      "legacy_phase": null,
+      "legacy_priority": null,
+      "line_number": 0,
+      "module_path": "tests/fixtures/components/Navigation.jsx",
+      "source_hash": "<normalized>",
+      "symbol": "Navigation"
+    }
+  ],
+  "edges": [
+    {
+      "from": 1,
+      "to": 4
+    },
+    {
+      "from": 1,
+      "to": 5
+    },
+    {
+      "from": 1,
+      "to": 6
+    },
+    {
+      "from": 1,
+      "to": 7
+    },
+    {
+      "from": 4,
+      "to": 3
+    },
+    {
+      "from": 6,
+      "to": 8
+    },
+    {
+      "from": 8,
+      "to": 2
+    }
+  ],
+  "generated_at": "<normalized>",
+  "modules": [
+    {
+      "imports": [
+        "Features",
+        "Footer",
+        "Header",
+        "HeroImage",
+        "React"
+      ],
+      "module_path": "tests/fixtures/components/App.jsx",
+      "source_hash": "<normalized>"
+    },
+    {
+      "imports": [
+        "React"
+      ],
+      "module_path": "tests/fixtures/components/Button.jsx",
+      "source_hash": "<normalized>"
+    },
+    {
+      "imports": [
+        "React"
+      ],
+      "module_path": "tests/fixtures/components/FeatureCard.jsx",
+      "source_hash": "<normalized>"
+    },
+    {
+      "imports": [
+        "FeatureCard",
+        "React"
+      ],
+      "module_path": "tests/fixtures/components/Features.jsx",
+      "source_hash": "<normalized>"
+    },
+    {
+      "imports": [
+        "React"
+      ],
+      "module_path": "tests/fixtures/components/Footer.jsx",
+      "source_hash": "<normalized>"
+    },
+    {
+      "imports": [
+        "Navigation",
+        "React"
+      ],
+      "module_path": "tests/fixtures/components/Header.jsx",
+      "source_hash": "<normalized>"
+    },
+    {
+      "imports": [
+        "React"
+      ],
+      "module_path": "tests/fixtures/components/HeroImage.jsx",
+      "source_hash": "<normalized>"
+    },
+    {
+      "imports": [
+        "Button",
+        "React"
+      ],
+      "module_path": "tests/fixtures/components/Navigation.jsx",
+      "source_hash": "<normalized>"
+    }
+  ],
+  "schema_version": "1.1"
+}

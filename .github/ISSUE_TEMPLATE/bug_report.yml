@@ -1,0 +1,48 @@
+name: Bug report
+description: Something AlB'DO does wrong, or a build or server error you did not expect.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems go to private vulnerability reporting, not here. See SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `albedo --version`.
+      placeholder: albedo 1.1.0-rc.3
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux x64
+        - Linux arm64
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows x64
+        - Docker image
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Smallest reproduction
+      description: The component, config or commands that show it. A repository link is fine.
+      render: tsx
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: Error text, `albedo doctor` output, or logs (`RUST_LOG=albedo=debug`).
+      render: text

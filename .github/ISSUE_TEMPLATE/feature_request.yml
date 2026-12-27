@@ -1,0 +1,20 @@
+name: Feature request
+description: Something AlB'DO should do that it does not.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to build, and where AlB'DO gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: How it could work from the author's side. Code sketches welcome.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do today instead

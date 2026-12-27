@@ -1,0 +1,28 @@
+[package]
+name              = "albedo-node"
+version.workspace     = true
+edition.workspace     = true
+rust-version.workspace = true
+authors.workspace     = true
+license.workspace     = true
+repository.workspace  = true
+homepage.workspace    = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dom-render-compiler           = { workspace = true }
+napi.workspace                = true
+napi-derive.workspace         = true
+once_cell.workspace           = true
+serde_json.workspace          = true
+
+[build-dependencies]
+napi-build = "2.1"
+
+# Opt this crate into `[workspace.lints]`. Without this table the workspace lint
+# configuration is inert — declared and never applied — which is how
+# `unsafe_code` sat "forbid" over a tree containing `unsafe`.
+[lints]
+workspace = true

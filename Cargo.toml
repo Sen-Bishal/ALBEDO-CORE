@@ -1,0 +1,392 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/albedo-node",
+    "crates/albedo-server",
+]
+
+[workspace.package]
+version      = "1.1.0-rc.3"
+edition      = "2021"
+# 1.88: the floor the dependency tree declares (ratatui 0.30's crates, darling
+# 0.23, napi-build); the code itself needs 1.82 (`Option::is_none_or`). Was
+# "1.77.0", which nothing here builds on. Floor taken from the dependencies'
+# declarations, not from a build with a 1.88 toolchain (14 Nov 2026).
+rust-version = "1.88.0"
+authors      = ["Bishal Sen <bishalsenpersonal@gmail.com>"]
+license      = "MIT"
+repository   = "https://github.com/Sen-Bishal/albedo-core"
+homepage     = "https://github.com/Sen-Bishal/albedo-core"
+keywords     = ["jsx", "tsx", "compiler", "ssr", "runtime"]
+categories   = ["web-programming", "compilers", "development-tools"]
+
+[workspace.dependencies]
+# Internal
+dom-render-compiler = { path = "." }
+
+# Async runtime
+tokio         = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync", "io-util"] }
+tokio-stream  = { version = "0.1", features = ["sync"] }
+async-trait   = { version = "0.1" }
+async-stream  = { version = "0.3" }
+base64        = { version = "0.22" }
+futures-util  = { version = "0.3" }
+
+# Web framework
+axum             = { version = "0.8" }
+bytes            = { version = "1.7" }
+http             = { version = "1.1" }
+matchit          = { version = "0.8" }
+url              = { version = "2.5" }
+# APERTURE · A0 — the outbound HTTP client.
+# `rustls-tls` rather than native-tls so the TLS stack is the one `quinn`
+# already pulls in; `default-features = false` drops the default native-tls
+# path and its OpenSSL/schannel probing. `hyper`, `rustls`, `tokio-rustls`,
+# `webpki-roots` and `h2` were already in `Cargo.lock` transitively, so this
+# adds far less to the tree than its dependency list suggests.
+reqwest          = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset"] }
+uuid             = { version = "1", features = ["v4"] }
+
+# `sha2` hashes tokens and content for cache keys and signatures.
+# `rand` supplies random tokens — `uuid`'s v4 gives 122 bits, which is fine
+# for a tab id and short of what a bearer credential should carry.
+sha2             = { version = "0.10" }
+rand             = { version = "0.8" }
+
+# Serialization
+# SWC 0.37.x still relies on serde::__private, which changed in newer serde releases.
+serde            = { version = "=1.0.217", features = ["derive", "rc"] }
+serde_json       = { version = "1" }
+bincode          = { version = "2", features = ["serde"] }
+toml             = { version = "0.8" }
+
+# Parsing (SWC)
+swc_common                     = { version = "0.37" }
+swc_ecma_ast                   = { version = "0.118" }
+swc_ecma_codegen               = { version = "0.155" }
+swc_ecma_minifier              = { version = "0.204", default-features = false }
+swc_ecma_parser                = { version = "0.149" }
+swc_ecma_transforms_base       = { version = "0.145" }
+swc_ecma_transforms_module     = { version = "=0.190.0" }
+# Deep recursion on a thread that may have a small stack. Already in the tree
+# (swc's parser uses it).
+stacker = "0.1.22"
+swc_ecma_transforms_react      = { version = "0.191" }
+swc_ecma_transforms_typescript = { version = "0.198" }
+swc_ecma_visit                 = { version = "0.104" }
+
+# Concurrency
+crossbeam  = { version = "0.8" }
+dashmap    = { version = "5.5" }
+rayon      = { version = "1" }
+
+# Caching / collections
+once_cell   = { version = "1" }
+lru         = { version = "0.12" }
+ahash       = { version = "0.8" }
+rustc-hash  = { version = "2" }
+
+# Hashing / SIMD (Cycle 2 — SoA IR refactor)
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+wide        = { version = "0.7" }
+
+# Error handling
+thiserror  = { version = "1" }
+anyhow     = { version = "1" }
+
+# Logging / tracing
+tracing            = { version = "0.1" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# System / utilities
+# The `albedo` binary's global allocator. See `src/bin/albedo.rs` for the
+# measurement that put it there.
+mimalloc      = { version = "0.1" }
+core_affinity = { version = "0.8" }
+num_cpus      = { version = "1" }
+rquickjs      = { version = "0.14" }
+time          = { version = "0.3", features = ["formatting"] }
+
+# File system / watching
+notify   = { version = "6" }
+# `watch.ignore` in albedo.config. Already in the lock file; no new vendor cost.
+glob     = { version = "0.3" }
+walkdir  = { version = "2" }
+# The `albedo` CLI's terminal UI. `ratatui` re-exports the `crossterm`
+# it was built against, so the binary uses `ratatui::crossterm` rather
+# than declaring a second, independently-versioned backend.
+ratatui  = { version = "0.30" }
+
+# QUIC / TLS
+quinn            = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls-pemfile   = { version = "2.2" }
+# In-process HTTPS. The versions are the ones axum 0.8 and quinn already
+# resolve to, so this adds a direct edge to crates the tree already builds
+# rather than a second, independently-versioned TLS stack.
+rustls           = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls     = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper            = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util       = { version = "0.1", features = ["server", "server-auto", "server-graceful", "tokio"] }
+# ACME (Let's Encrypt) over TLS-ALPN-01 — completes during the TLS handshake
+# on the HTTPS port, so no port 80 and no proxy.
+# 🪤 `default-features = false` is load-bearing: the defaults pull **aws-lc-rs**,
+# a SECOND crypto provider alongside the `ring` this tree already uses via quinn.
+# Two providers in one process is the "no process-level CryptoProvider" panic,
+# and aws-lc-rs additionally needs a C toolchain to build.
+rustls-acme      = { version = "0.15", default-features = false, features = ["ring", "tokio", "webpki-roots"] }
+rustls-pki-types = { version = "1.9" }
+
+# Markdown pages — a `.md` file under `routes/` is a route (`src/markdown.rs`).
+# CommonMark is a spec with a 600-case conformance suite and a long tail of
+# precedence rules; *wrap, do not innovate* applies exactly as it does to
+# multipart and cron. `pulldown-cmark` is the pull parser rustdoc and mdBook are
+# built on. `default-features = false` drops its HTML writer and CLI: the page is
+# lowered to JSX, never to HTML, so the evaluator's own escaping is the only
+# path text takes to the wire.
+pulldown-cmark = { version = "0.13", default-features = false }
+
+# Inbound webhooks — the HMAC-SHA256 every payment and code host signs its POSTs
+# with (`src/webhook.rs`). RustCrypto's `hmac` over the `sha2` already here: one
+# crate on the `digest` 0.10 both share, and `verify_slice` compares in constant
+# time, which a hand-rolled `==` over two digests does not.
+hmac = { version = "0.12" }
+
+# `crypto.subtle.verify` in server code (`src/runtime/web_api.rs`): the RSA and
+# P-256 checks an identity provider's tokens need. The provider rustls uses.
+ring = { version = "0.17" }
+
+# NAPI (Node.js bridge)
+napi        = { version = "2.16", default-features = false, features = ["napi8", "serde-json"] }
+napi-derive = { version = "2.16" }
+
+# Testing / benchmarks
+criterion = { version = "0.5", features = ["html_reports"] }
+tempfile  = { version = "3" }
+# 15.1 · uploads — the multipart parser. `multer` rather than a hand-rolled one:
+# multipart is a format with a long history of parser bugs, item 15's own rule
+# for a table-stakes surface is *wrap, do not innovate*, and this is the crate
+# axum's own `Multipart` extractor is built on. Used directly rather than
+# through that extractor because the action dispatch is a manual handler with
+# the body already in hand, and `multer` takes any byte stream plus a boundary.
+multer    = { version = "3" }
+# Smaller copies of an app's own pictures. Only the two formats it writes.
+image     = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+regex     = { version = "1" }
+tower     = { version = "0.5", features = ["util"] }
+# `compression-gzip` is a *runtime* feature, not a test one: without it the
+# server ships ~96 KB of uncompressed client JS on every page. gzip rather than
+# brotli because `flate2` is one small crate and captures most of the ratio on
+# text; adding `compression-br` later is a one-word change here.
+tower-http = { version = "0.6", features = ["catch-panic", "compression-gzip"] }
+
+[workspace.lints.rust]
+# `deny`, not `forbid`, and the difference is the whole point: `forbid` cannot be
+# locally relaxed, so under it the two real `unsafe` sites in this tree
+# (`src/runtime/arena.rs` — the arena allocator; `src/runtime/eval/core.rs` — the
+# thread-local raw-pointer derefs) could only exist by the lint never being
+# applied at all. That is exactly the state this table was in until the crates
+# below opted in: declared and inert. Under `deny` the exceptions are
+# `#![allow(unsafe_code)]` with a written justification, which makes them an
+# audited list of two rather than an unenforced slogan.
+unsafe_code      = "deny"
+missing_docs     = "warn"
+unused_imports   = "deny"
+dead_code        = "warn"
+unused_variables = "warn"
+
+[workspace.lints.clippy]
+all      = "deny"
+pedantic = "warn"
+
+# ── Root crate (dom-render-compiler) ────────
+
+[package]
+name              = "dom-render-compiler"
+version.workspace     = true
+edition.workspace     = true
+rust-version.workspace = true
+authors.workspace     = true
+license.workspace     = true
+repository.workspace  = true
+homepage.workspace    = true
+keywords.workspace    = true
+categories.workspace  = true
+# Phase P · Stream A — disable Cargo's `src/bin/*.rs` auto-discovery
+# so the `albedo.rs` bin (now owned by the `albedo-server` crate via a
+# cross-crate `path` entry) doesn't get compiled twice. Only the bins
+# explicitly listed below build under `dom-render-compiler`.
+autobins = false
+
+# Developer tools. Not part of the product and not in a release: each builds
+# only with `--features dev-tools`, so `cargo build --release` produces the
+# `albedo` binary alone.
+[[bin]]
+name = "dom-compiler"
+path = "src/bin/dom-compiler.rs"
+required-features = ["dev-tools"]
+
+# Note: the `albedo` CLI moved to the `albedo-server` crate in Phase P
+# Stream A so it can call `boot_production_server` without re-introducing
+# the workspace dependency cycle (`albedo-server` depends on
+# `dom-render-compiler`). The source file still lives at
+# `src/bin/albedo.rs` — `crates/albedo-server/Cargo.toml` carries a
+# `[[bin]]` entry with `path = "../../src/bin/albedo.rs"` so the file
+# stays in place while compiling against the server's dep tree.
+
+[[bin]]
+name = "albedo-bench"
+path = "src/bin/albedo-bench.rs"
+required-features = ["dev-tools"]
+
+[features]
+# The benchmark harness and the legacy analysis CLI. Off by default and never
+# shipped; see the `[[bin]]` entries above.
+dev-tools = []
+# Test doubles and fixtures (a recording substrate, a scripted transport, a
+# hand-moved clock, a seeded demo schema). Enabled only through the
+# dev-dependencies below, so tests and benches see them and a release build
+# does not contain them.
+test-support = []
+
+[dependencies]
+async-trait.workspace        = true
+# Live-update frames are `Bytes`, so one encoded frame fans out to every
+# subscriber as a reference-count bump rather than a copy each. Already in the
+# lock file through tokio and hyper.
+bytes.workspace              = true
+# APERTURE · A2 — `join_all` over the requests one suspension staged. Already in
+# the lock file via albedo-server; no new vendor cost.
+futures-util.workspace       = true
+crossbeam.workspace          = true
+core_affinity.workspace      = true
+dashmap.workspace            = true
+rayon.workspace              = true
+once_cell.workspace          = true
+lru.workspace                = true
+ahash.workspace              = true
+rustc-hash.workspace         = true
+xxhash-rust.workspace        = true
+wide.workspace               = true
+serde.workspace              = true
+serde_json.workspace         = true
+bincode.workspace            = true
+toml.workspace               = true
+thiserror.workspace          = true
+anyhow.workspace             = true
+tokio.workspace              = true
+tracing.workspace            = true
+tracing-subscriber.workspace = true
+uuid.workspace               = true
+sha2.workspace               = true
+rand.workspace               = true
+base64.workspace             = true
+# `request.formData()` in server code, parsed as uploads are.
+multer.workspace             = true
+num_cpus.workspace           = true
+walkdir.workspace            = true
+notify.workspace             = true
+glob.workspace               = true
+rquickjs.workspace           = true
+time.workspace               = true
+pulldown-cmark.workspace     = true
+hmac.workspace               = true
+ring.workspace               = true
+reqwest.workspace            = true
+url.workspace                = true
+
+swc_common.workspace                     = true
+swc_ecma_ast.workspace                   = true
+swc_ecma_codegen.workspace               = true
+swc_ecma_minifier.workspace              = true
+swc_ecma_parser.workspace                = true
+swc_ecma_transforms_base.workspace       = true
+swc_ecma_transforms_module.workspace     = true
+stacker = { workspace = true }
+swc_ecma_transforms_react.workspace      = true
+swc_ecma_transforms_typescript.workspace = true
+swc_ecma_visit.workspace                 = true
+
+[dev-dependencies]
+# Turns on `test-support` for this crate's own tests and benches only.
+dom-render-compiler = { path = ".", features = ["test-support"] }
+tempfile.workspace  = true
+regex.workspace     = true
+criterion.workspace = true
+
+# For `tests/adversarial_corpus_sweep.rs`, which rewrites the corpus's string
+# literals and must agree with the compiler about what a string literal *is*.
+# A hand-rolled scanner would be a second spelling of that rule and would get
+# JSX wrong — `<span>say "hi"</span>` has no string literal in it at all. These
+# are already compiled for the library; sharing them adds no supply chain.
+swc_common.workspace     = true
+swc_ecma_ast.workspace   = true
+swc_ecma_parser.workspace = true
+swc_ecma_visit.workspace = true
+
+[[bench]]
+name    = "frame_tick"
+harness = false
+
+[[bench]]
+name    = "opcode_wire"
+harness = false
+
+# Phase P · Stream G — Speed-claim parity benches. Each is a
+# standalone Criterion bench that prints structured byte-count or
+# latency numbers to stderr alongside the timing measurement, so
+# the harvested values feed straight into the README's perf table.
+# See `benchmarks/parity/README.md` for the methodology + how to
+# refresh the published numbers.
+[[bench]]
+name    = "parity_fcp_bytes"
+harness = false
+
+[[bench]]
+name    = "parity_hydration_bytes"
+harness = false
+
+[[bench]]
+name    = "parity_action_roundtrip"
+harness = false
+
+[[bench]]
+name    = "parity_cold_start"
+harness = false
+
+# Opt this crate into `[workspace.lints]`. Without this table the workspace lint
+# configuration is inert — declared and never applied — which is how
+# `unsafe_code` sat "forbid" over a tree containing `unsafe`.
+[lints]
+workspace = true
+
+# 🔴 Measured 2026-09-17: `target/` had reached **440 GB**, of which **266 GB was
+# `.pdb` debug symbols** — 1 275 files, many over 400 MB, including several
+# copies of the SAME test binary under different input hashes (`metrics_http`
+# twice at ~430 MB each). Cargo never garbage-collects a stale hashed artifact,
+# so every change to a test's inputs mints another full symbol file and keeps
+# the old one for the life of the directory.
+#
+# Without this table `debug` defaults to full debug info, which is what makes
+# those files that size. `line-tables-only` keeps the `file:line` that panic
+# backtraces need — this project reads them on every test failure — and drops
+# the type and variable tables that account for nearly all of the bulk.
+#
+# 🪤 Do **not** set `debug = false` here to save more: a backtrace without line
+# numbers turns a failing test into a hunt, and the access-violation work
+# (`project_lib_test_access_violation`) depends on reading them.
+[profile.dev]
+debug = "line-tables-only"
+
+# Dependencies only: workspace crates keep their line tables, so a failing test
+# still names our `file:line`. Measured 2026-12-19 on `metrics_http`: its `.pdb`
+# went from 254 MB to 163 MB. To see line numbers inside one dependency, add
+# `[profile.dev.package.<name>]` with `debug = "line-tables-only"`.
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level     = 3
+lto           = true
+codegen-units = 1
+strip         = true

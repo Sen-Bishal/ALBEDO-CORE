@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # fmt gates since the one-off reformat (04431d2, 15 Nov 2026). It is pinned to
+  # the nightly that reformat used: rustfmt.toml needs nightly options
+  # (wrap_comments, normalize_comments), and their output can change between
+  # nightlies, so an unpinned check could fail on untouched code. Bump the pin
+  # and reformat in the same commit.
+  # clippy stays advisory until its lint debt is cleared.
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-19
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt check
+        run: cargo fmt --all -- --check
+
+  # Stable, like the release: lints a nightly adds are not the ones we ship
+  # under, and a floating nightly can fail this job with no commit.
+  clippy:
+    name: clippy (advisory until lint debt is cleared)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo clippy
+        run: cargo clippy -p dom-render-compiler -p albedo-server -p albedo-node --all-targets -- -D warnings
+
+  # On stable, the compiler every release is built with (release.yml). They ran
+  # on a floating nightly until 6 Dec 2026: the suite tested a
+  # compiler we never ship with, and a new nightly could turn main red with no
+  # commit. `rust-toolchain.toml` still says nightly, for rustfmt's options;
+  # RUSTUP_TOOLCHAIN overrides it here.
+  test:
+    name: Test · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # --no-fail-fast: without it cargo stops at the first failing test binary,
+      # every binary after it never runs, and their failures stay invisible
+      # (14 Nov 2026: one compile error hid 12 cross-platform failures).
+      - name: Test compiler
+        run: cargo test -p dom-render-compiler --no-fail-fast
+
+      - name: Test server
+        if: ${{ !cancelled() }}
+        run: cargo test -p albedo-server --no-fail-fast
+
+  # The Linux binary exactly as release.yml builds it: stable, --locked, inside
+  # Debian 12. Debian 12 is not a detail: `ship --target docker` runs this
+  # binary inside `debian:bookworm-slim`, and one built on the runner's own
+  # newer glibc refuses to start there.
+  release-build:
+    name: Release build · stable
+    runs-on: ubuntu-latest
+    container: rust:1-bookworm
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      # `ring` and some swc crates want a C/C++ toolchain and cmake.
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake clang
+          rustup toolchain install stable --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64-bookworm
+
+      - name: Build the albedo binary
+        run: cargo build --release --locked -p albedo-server --bin albedo
+
+      - name: Smoke test
+        run: ./target/release/albedo --version
+
+      - name: Keep the binary for the deploy smoke
+        uses: actions/upload-artifact@v4
+        with:
+          name: albedo-linux-x64-ci
+          path: target/release/albedo
+          if-no-files-found: error
+          retention-days: 3
+
+  # Deploy a fresh app the ways a customer does — `ship --target binary` and
+  # `ship --target docker` — and use it over HTTP: a page, a form, a restart, the
+  # form again.
+  deploy-smoke:
+    name: Deploy smoke · binary + docker
+    needs: release-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: albedo-linux-x64-ci
+          path: dist
+
+      - name: Test deploy smoke failure paths
+        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
+
+      - name: Ship, serve, send a form, restart, send another
+        run: |
+          chmod +x dist/albedo
+          bash scripts/ci/deploy-smoke.sh dist/albedo

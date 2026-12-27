@@ -1,0 +1,110 @@
+[package]
+name              = "albedo-server"
+version.workspace     = true
+edition.workspace     = true
+rust-version.workspace = true
+authors.workspace     = true
+license.workspace     = true
+repository.workspace  = true
+homepage.workspace    = true
+
+[dependencies]
+async-trait.workspace          = true
+async-stream.workspace         = true
+axum.workspace                 = true
+base64.workspace               = true
+image.workspace                = true
+bytes.workspace                = true
+dashmap.workspace              = true
+dom-render-compiler.workspace  = true
+futures-util.workspace         = true
+http.workspace                 = true
+matchit.workspace              = true
+serde.workspace                = true
+serde_json.workspace           = true
+thiserror.workspace            = true
+# `fs`: static files use `tokio::fs`.
+tokio = { workspace = true, features = ["fs"] }
+tokio-stream.workspace         = true
+tracing.workspace              = true
+# The `albedo` binary is the only thing that *subscribes*; the library only
+# emits. Without this the ~66 instrumentation sites in the tree have no receiver.
+tracing-subscriber.workspace   = true
+url.workspace                  = true
+# The `albedo` binary's global allocator — `src/bin/albedo.rs` has the numbers.
+mimalloc.workspace             = true
+uuid.workspace                 = true
+# `albedo test` runs each test file in a temp dir.
+tempfile.workspace             = true
+quinn.workspace                = true
+rustls-pemfile.workspace       = true
+rustls.workspace               = true
+tokio-rustls.workspace         = true
+rustls-acme.workspace          = true
+hyper.workspace                = true
+hyper-util.workspace           = true
+tower.workspace                = true
+rustls-pki-types.workspace     = true
+tower-http.workspace           = true
+xxhash-rust.workspace          = true
+
+# Phase P · Stream A — the `albedo` CLI bin lives here (rather than in
+# the root `dom-render-compiler` crate) so its `serve` subcommand can
+# call `boot_production_server` without forming a workspace dep cycle.
+# The source file remains at `<workspace>/src/bin/albedo.rs` and is
+# reached via the relative `path` below; `include_str!` paths inside
+# that file resolve from its on-disk location, not the crate root, so
+# the existing `../../assets/...` / `../../scaffold/...` includes still
+# work. The bin's extra deps (`notify`, `walkdir`) come in as ordinary
+# dependencies above-level so they're available to the bin without
+# polluting the `albedo_server` library's surface — the library uses
+# none of them.
+notify  = { workspace = true }
+walkdir = { workspace = true }
+ratatui = { workspace = true }
+
+# 15.1 · uploads — the multipart parser, the content-address hash, and the
+# temp-file name. `sha2` and `rand` are already the crates AUTH mints session
+# tokens with, so an upload id and a session token come from the same two.
+multer.workspace = true
+sha2.workspace   = true
+rand.workspace   = true
+
+[dev-dependencies]
+# The compiler crate's test doubles, for this crate's tests only.
+dom-render-compiler = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+# 13.1 only: `tokio::test(start_paused)` needs `test-util`. The drain
+# deadline is a timer, and a test that really slept 5 s to prove a 5 s timeout
+# would be the slowest test in the suite for the weakest reason. The paused
+# clock makes it exact and instant.
+tokio = { workspace = true, features = ["test-util"] }
+# 13.4 only: the fly.toml test PARSES the emitted file rather than string
+# matching it, because `kill_signal` written under a table header is valid
+# TOML that Fly silently ignores -- a defect no `contains()` can see.
+toml.workspace = true
+# APERTURE gate 5c only: the context-pool gate builds runtimes and contexts
+# directly, because the question it settles is what the pool should be made OF.
+# Nothing in the crate's own code links rquickjs — the engine stays behind
+# `dom-render-compiler`'s seam.
+rquickjs.workspace = true
+tower.workspace = true
+# The HTTP tests drive a *running* server rather than `Router::oneshot`, because
+# the login runtime is installed by `run_with_ready` and not by `build()`.
+reqwest.workspace = true
+# `tests/core_app_http.rs` signs the tokens an outside login service would.
+ring.workspace = true
+# R1b (T-0026) only: `tests/webtransport_authority.rs` drives the WT listener with
+# a real quinn client, which needs a self-signed certificate made at test time.
+# Already in the lockfile (via rustls-acme); default features = crypto + pem + ring.
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+
+[[bin]]
+name = "albedo"
+path = "../../src/bin/albedo.rs"
+
+# Opt this crate into `[workspace.lints]`. Without this table the workspace lint
+# configuration is inert — declared and never applied — which is how
+# `unsafe_code` sat "forbid" over a tree containing `unsafe`.
+[lints]
+workspace = true

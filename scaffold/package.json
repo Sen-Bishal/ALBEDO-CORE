@@ -1,0 +1,18 @@
+{
+  "name": "__ALBEDO_APP_NAME__",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "albedo dev",
+    "build": "albedo build",
+    "ship": "albedo ship",
+    "test": "albedo test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "clsx": "^2.0.0",
+    "typescript": "^7.0.0"
+  }
+}

@@ -1,0 +1,105 @@
+// Each expression, and what Node 24.18.0 answers to it as JSON. One pair per two lines.
+new URL('https://u:p@Ex%41mple.com:8080/a/../b c?q=1&r=%20#f').href
+"https://u:p@example.com:8080/b%20c?q=1&r=%20#f"
+new URL('../x?y=1', 'https://api.test/a/b/c').href
+"https://api.test/a/x?y=1"
+new URL('https://api.test:443/').host
+"api.test"
+[...['href','origin','protocol','username','password','host','hostname','port','pathname','search','hash']].map(k => new URL('postgresql://user:p%40ss@ep-1.neon.tech:5432/db?sslmode=require#h')[k])
+["postgresql://user:p%40ss@ep-1.neon.tech:5432/db?sslmode=require#h","null","postgresql:","user","p%40ss","ep-1.neon.tech:5432","ep-1.neon.tech","5432","/db","?sslmode=require","#h"]
+(() => { const u = new URL('https://api.test/rest/v1/todos'); u.searchParams.set('select', 'id,"a b"'); u.searchParams.append('id', 'eq.1'); return u.toString(); })()
+"https://api.test/rest/v1/todos?select=id%2C%22a+b%22&id=eq.1"
+(() => { const u = new URL('https://api.test/?a=1&b=2'); const p = u.searchParams; u.search = '?c=3'; return [p.get('a'), p.get('c'), p === u.searchParams]; })()
+[null,"3",true]
+(() => { const u = new URL('https://api.test/a'); u.protocol = 'http'; u.host = 'x.test:81'; u.port = '82'; u.pathname = 'p q'; u.hash = 'z'; u.port = 'no'; return u.href; })()
+"http://x.test:82/p%20q#z"
+(() => { try { new URL('nope'); } catch (e) { return [e instanceof TypeError, e.code]; } })()
+[true,"ERR_INVALID_URL"]
+(() => { try { new URL('https://a.test').href = 'nope'; return 'set'; } catch (e) { return e instanceof TypeError; } })()
+true
+[URL.canParse('nope'), URL.canParse('/a', 'https://a.test'), URL.parse('nope')]
+[false,true,null]
+JSON.stringify({ u: new URL('https://a.test') })
+"{\"u\":\"https://a.test/\"}"
+new URL('https://a.test/\ud800').pathname
+"/%EF%BF%BD"
+[...new URLSearchParams('?a=1&a=2&b=%E2%9C%93+x')]
+[["a","1"],["a","2"],["b","✓ x"]]
+new URLSearchParams([['a', '1 2'], ['b', 'é&=']]).toString()
+"a=1+2&b=%C3%A9%26%3D"
+new URLSearchParams({ a: 1, b: null }).toString()
+"a=1&b=null"
+(() => { const p = new URLSearchParams('b=2&a=1&b=3&c=4'); p.sort(); p.set('b', '9'); p.delete('c'); return [p.toString(), p.size, p.getAll('b'), p.has('a', '2')]; })()
+["a=1&b=9",2,["9"],false]
+new URLSearchParams(new URLSearchParams('x=1')).get('x')
+"1"
+(() => { const h = new Headers({ 'X-A': '1', Accept: 'b' }); h.append('x-a', ' 2 '); h.set('Z', 'z'); return [[...h], h.get('X-a'), h.has('ACCEPT'), h.get('none')]; })()
+[[["accept","b"],["x-a","1, 2"],["z","z"]],"1, 2",true,null]
+[...new Headers(new Headers([['a', '1'], ['A', '2']])).keys()]
+["a"]
+(() => { const h = new Headers(); h.append('Set-Cookie', 'a=1'); h.append('set-cookie', 'b=2'); return [h.getSetCookie(), [...h].length]; })()
+[["a=1","b=2"],2]
+(() => { try { new Headers({ 'bad name': '1' }); } catch (e) { return e instanceof TypeError; } })()
+true
+(() => { try { new Headers({ a: 'x\r\ny' }); } catch (e) { return e instanceof TypeError; } })()
+true
+(() => { const r = new Request('https://a.test/x', { method: 'post', body: new URLSearchParams({ a: 1 }), headers: { b: '2' } }); return [r.method, r.url, r.headers.get('content-type'), r.headers.get('b')]; })()
+["POST","https://a.test/x","application/x-www-form-urlencoded;charset=UTF-8","2"]
+new Request('https://a.test', { method: 'PUT', body: 'hi' }).text()
+"hi"
+new Request(new Request('https://a.test/1', { headers: { a: '1' } }), { method: 'DELETE' }).headers.get('a')
+"1"
+(async () => { const r = new Response('{"a":1}', { status: 201, headers: { 'X-Y': 'z' } }); return [r.ok, r.status, r.headers.get('x-y'), r.headers.get('content-type'), await r.clone().json(), await r.text()]; })()
+[true,201,"z","text/plain;charset=UTF-8",{"a":1},"{\"a\":1}"]
+(async () => { const r = Response.json({ a: 1 }); return [r.headers.get('content-type'), await r.json()]; })()
+["application/json",{"a":1}]
+(async () => [...new Uint8Array(await new Response('é✓').arrayBuffer())])()
+[195,169,226,156,147]
+new Response(new Uint8Array([104, 105])).text()
+"hi"
+(() => { try { new Response('', { status: 99 }); } catch (e) { return e instanceof RangeError; } })()
+true
+[atob('aGk='), atob(' aG k '), btoa('hi\xff'), btoa(''), atob(btoa('\x00\x01\xfe'))].join('|')
+"hi|hi|aGn/||\u0000\u0001þ"
+(() => { try { btoa('✓'); } catch (e) { return [e.name, e.code, e instanceof DOMException, e instanceof Error]; } })()
+["InvalidCharacterError",5,true,true]
+(() => { try { atob('a'); } catch (e) { return e.name; } })()
+"InvalidCharacterError"
+(() => { const c = new AbortController(); const s = []; c.signal.addEventListener('abort', (e) => s.push(e.type, c.signal.aborted)); c.signal.onabort = () => s.push('on'); c.abort(); c.abort(); return [s.sort(), c.signal.reason.name, c.signal.reason.code]; })()
+[["abort","on",true],"AbortError",20]
+(() => { const c = new AbortController(); c.abort('why'); try { c.signal.throwIfAborted(); } catch (e) { return e; } })()
+"why"
+(() => { const a = new AbortController(), s = AbortSignal.any([a.signal, new AbortController().signal]); a.abort('x'); return [s.aborted, s.reason, AbortSignal.abort('y').reason]; })()
+[true,"x","y"]
+(() => { const t = new EventTarget(); const s = []; const f = (e) => s.push(e.detail); t.addEventListener('x', f, { once: true }); t.addEventListener('y', f); t.dispatchEvent(new CustomEvent('x', { detail: 1 })); t.dispatchEvent(new CustomEvent('x', { detail: 2 })); t.removeEventListener('y', f); t.dispatchEvent(new CustomEvent('y')); return s; })()
+[1]
+(() => { const e = new Event('x', { cancelable: true }); const t = new EventTarget(); t.addEventListener('x', { handleEvent(e) { e.preventDefault(); } }); return [t.dispatchEvent(e), e.target === t]; })()
+[false,true]
+(() => { const a = { d: new Date(5), m: new Map([[1, { x: 1 }]]), s: new Set([1]), r: /a/gi, u: new Uint8Array([1, 2]), n: undefined, l: [1, , 3] }; a.self = a; const b = structuredClone(a); return [b !== a, b.self === b, b.d.getTime(), b.m.get(1).x, b.m.get(1) !== a.m.get(1), b.s.has(1), String(b.r), [...b.u], 'n' in b, 1 in b.l]; })()
+[true,true,5,1,true,true,"/a/gi",[1,2],true,false]
+(() => { try { structuredClone({ f() {} }); } catch (e) { return [e.name, e.code]; } })()
+["DataCloneError",25]
+/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID())
+true
+(() => { const a = new Uint32Array(8); const b = crypto.getRandomValues(a); return [a === b, a.some((n) => n > 65535)]; })()
+[true,true]
+(() => { try { crypto.getRandomValues(new Float64Array(1)); } catch (e) { return 'refused'; } })()
+"refused"
+(() => { try { crypto.getRandomValues(new Uint8Array(65537)); } catch (e) { return e.name; } })()
+"QuotaExceededError"
+(async () => { const hex = (b) => [...new Uint8Array(b)].map((n) => n.toString(16).padStart(2, '0')).join(''); const d = new TextEncoder().encode('abc'); return [hex(await crypto.subtle.digest('SHA-256', d)), hex(await crypto.subtle.digest({ name: 'sha-512' }, d.buffer)).slice(0, 16), hex(await crypto.subtle.digest('SHA-384', new Uint8Array([0, ...d]).subarray(1))).slice(0, 16)]; })()
+["ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","ddaf35a193617aba","cb00753f45a35e8b"]
+(async () => { const hex = (b) => [...new Uint8Array(b)].map((n) => n.toString(16).padStart(2, '0')).join(''); const e = new TextEncoder(); const k = await crypto.subtle.importKey('raw', e.encode('key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']); const t = await crypto.subtle.sign('HMAC', k, e.encode('msg')); return [k.type, k.usages, hex(t), await crypto.subtle.verify('HMAC', k, t, e.encode('msg')), await crypto.subtle.verify('HMAC', k, t, e.encode('msG'))]; })()
+["secret",["sign","verify"],"2d93cbc1be167bcb1637a4a23cbff01a7878f0c50ee833954ea5221bb1b8c628",true,false]
+[Date.name, Date.length, new Date(0).constructor === Date, new Date(2020, 0, 2).getDate(), Date.UTC(2020, 0), typeof Date(), new Date('2020-01-01').toISOString(), new Date(NaN).getTime()]
+["Date",7,true,2,1577836800000,"string","2020-01-01T00:00:00.000Z",null]
+(() => { class D extends Date { x() { return 1; } } const d = new D(5); return [d.x(), d instanceof Date, d.getTime(), Object.prototype.toString.call(d)]; })()
+[1,true,5,"[object Date]"]
+[typeof setTimeout(() => {}, 1e9).valueOf(), clearTimeout(undefined), clearInterval(99999)].slice(1)
+[null,null]
+self === globalThis
+true
+(async () => { const k = await crypto.subtle.importKey('jwk', {"kty":"RSA","n":"yxkumshXfztBtp_FQO7p61KPN13X5nMoty1OmEeIKbZWEDVMsK3sfyv7YUELModA4PgfT9SdwIBjzReoPyyw7sUqFGMxWpF1TcYdsDCWPwf--EYvjGVF17Rn0ojkf4Xk0pYpVD04EcHE2gGXtwhJMBcCil7qL-I24WZF3cgEwOvu8P-05xjTgVUg2NNAEbauLTfARQAh6jTPMn27NfDuE-_uhxbLYaCYCtYJOCM6crwsHU-JOcheV7vK4W6yuh79bfHvc_Cb20URWmyPXgy0zT_rvMdvErG9i5VmoihsiViPjJvT90ibVijCV3FqYn2TU_4-wrvnvIuDadKnP9mdkQ","e":"AQAB"}, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, true, ['verify']); const s = Uint8Array.from(atob('KqMbSpeVMbRK4EL6FYhF+0rk9bHbWOjQspOdJhsMCu5KtzYSvwOMbxh4BtFHaX2sjENco7EeRDyUrKNJx88erFV0yldYhNUX04x79wziT6sXkMMtpi7gntg5J//j/8y9KDwo8bdGZc78rg/922KMVfgFpgVQ6Ji56yr741pv7mh+qrD/aCkI8zSaSJNQeAtAt8P8bBLmu6jMkZzoYG4+BJ/4JgHylEQhV5ebfkynHiatUnEKG1d7or6tb5gZhHlzLfmMxvZp1YE1vtb2S/JL8putopO8xMUgaz3ocurS4qivz2+MXz5TVPkOZq97JlwSri+XSPdJm19niDPD1G2zEA=='), (c) => c.charCodeAt(0)); const e = new TextEncoder(); return [k.type, await crypto.subtle.verify({"name":"RSASSA-PKCS1-v1_5"}, k, s, e.encode('head.body')), await crypto.subtle.verify({"name":"RSASSA-PKCS1-v1_5"}, k, s, e.encode('head.bodY'))]; })()
+["public",true,false]
+(async () => { const k = await crypto.subtle.importKey('jwk', {"kty":"EC","crv":"P-256","x":"R2YspiRLvwBoh5sWxnVGB5oKoigiAZ6dvKgLg_7FmaQ","y":"NlenNzp0VnGsDSi19QwqIq1orh9cZjMiTKdNRgW9a1Q"}, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']); const s = Uint8Array.from(atob('lunth6IaOjrm/bup0fG9NiDpg27AZ0zpM+6EhZ8pWbHDFi9ZPLtK34exr9PXxr8fCbDaIYCrd4XqaeFfkSjsAA=='), (c) => c.charCodeAt(0)); const e = new TextEncoder(); return [k.type, await crypto.subtle.verify({"name":"ECDSA","hash":{"name":"SHA-256"}}, k, s, e.encode('head.body')), await crypto.subtle.verify({"name":"ECDSA","hash":{"name":"SHA-256"}}, k, s, e.encode('head.bodY'))]; })()
+["public",true,false]

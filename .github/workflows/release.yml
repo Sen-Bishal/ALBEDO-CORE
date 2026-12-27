@@ -1,0 +1,417 @@
+name: Release
+
+# A release is a tag. `v1.2.3` builds `albedo` 1.2.3 for Windows x64, Linux
+# x64 and arm64, and macOS Intel and Apple Silicon, pushes the runtime image to
+# GHCR, and opens a DRAFT pre-release with the archives attached; publishing it
+# is a human decision.
+#
+# Run it by hand (Actions -> Release -> Run workflow) to rehearse: every
+# target is built, smoke-tested and packaged, the MSI included, the image is
+# built and checked, and the artifacts are kept on the run. Nothing is
+# published or pushed.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # rust-toolchain.toml pins nightly only for rustfmt's comment options. A
+  # release binary is built by the stable compiler.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  # Built inside Debian 12 rather than on the runner's own Ubuntu, so the binary
+  # needs at most glibc 2.35 and runs on Ubuntu 22.04+, Debian 12+ and the
+  # `debian:bookworm-slim` image `albedo ship --target docker` writes. A binary
+  # built on a newer runner refuses to start on all three.
+  #
+  # arm64 on GitHub's arm64 runner (free on public repositories), natively: no
+  # cross toolchain for ring. It feeds the arm64 half of the runtime image
+  # and arm64 Linux hosts (Graviton, Ampere, a Raspberry Pi 5).
+  build-linux:
+    name: Build · ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    container: rust:1-bookworm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # `ring` and some swc crates want a C/C++ toolchain and cmake.
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake clang
+          rustup toolchain install stable --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # The binary reports CARGO_PKG_VERSION. A tag that disagrees would ship an
+      # artifact named one version that calls itself another. A rehearsal has no
+      # tag and takes the crate's version.
+      - name: Check the tag matches the crate version
+        shell: bash
+        run: |
+          CRATE=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "$CRATE" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $CRATE"
+            exit 1
+          fi
+          echo "VERSION=$CRATE" >> "$GITHUB_ENV"
+
+      # The release page says what `release-notes/<tag>.md` says.
+      - name: Check the release has notes
+        if: github.ref_type == 'tag'
+        run: test -s "release-notes/$GITHUB_REF_NAME.md"
+
+      - name: Build
+        run: cargo build --release --locked -p albedo-server --bin albedo
+
+      # Run the binary we are about to ship. One that cannot start, or cannot
+      # make and build a new app, never reaches an archive.
+      - name: Smoke test and generate completions
+        shell: bash
+        run: |
+          BIN="$PWD/target/release/albedo"
+          ACTUAL=$("$BIN" --version)
+          if [ "$ACTUAL" != "albedo $VERSION" ]; then
+            echo "::error::the binary reports '$ACTUAL', expected 'albedo $VERSION'"
+            exit 1
+          fi
+          export ALBEDO_NO_TUI=1 NO_COLOR=1
+          SMOKE=$(mktemp -d)
+          "$BIN" init "$SMOKE/app"
+          (cd "$SMOKE/app" && "$BIN" test && "$BIN" build)
+          mkdir -p stage/completions
+          "$BIN" completions bash       > stage/completions/albedo.bash
+          "$BIN" completions zsh        > stage/completions/_albedo
+          "$BIN" completions fish       > stage/completions/albedo.fish
+          "$BIN" completions powershell > stage/completions/_albedo.ps1
+
+      # The binary we ship must serve, not only build: see build-macos.
+      - name: Serve smoke
+        shell: bash
+        run: |
+          apt-get install -y --no-install-recommends python3
+          SKIP_DOCKER=1 bash scripts/ci/deploy-smoke.sh target/release/albedo
+
+      - name: Package
+        shell: bash
+        run: |
+          NAME="albedo-core-${VERSION}-${TARGET}"
+          mkdir -p "stage/$NAME" dist
+          cp target/release/albedo "stage/$NAME/albedo"
+          chmod 755 "stage/$NAME/albedo"
+          cp -R stage/completions "stage/$NAME/completions"
+          cp LICENSE.md README.md "stage/$NAME/"
+          tar -C stage -czf "dist/$NAME.tar.gz" "$NAME"
+          (cd dist && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: albedo-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # The runtime image `ghcr.io/sen-bishal/albedo-core:<version>`, linux/amd64 and
+  # linux/arm64, from the two Linux binaries above, unchanged. It is what
+  # `albedo ship --target docker` builds on, so a customer on
+  # Windows or macOS never needs a Linux albedo of their own.
+  #
+  # A tag pushes it; a rehearsal builds both platforms and runs the amd64 one,
+  # and pushes nothing. `:latest` moves only for a full release, never for a
+  # pre-release (a version with a `-`).
+  image:
+    name: Runtime image · linux/amd64 + linux/arm64
+    needs: [build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # build-push-action uploads a `*.dockerbuild` record artifact per build
+      # by default. Those broke the publish job's download (v1.1.0-rc.1) and
+      # are not release assets: do not make them.
+      DOCKER_BUILD_RECORD_UPLOAD: false
+      DOCKER_BUILD_SUMMARY: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the Linux archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: albedo-*-unknown-linux-gnu
+          path: archives/
+          merge-multiple: true
+
+      - name: Lay out one binary per platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          for pair in amd64:x86_64 arm64:aarch64; do
+            platform=${pair%%:*}; arch=${pair##*:}
+            mkdir -p "image/bin/$platform"
+            tar -xzf "archives/albedo-core-$VERSION-$arch-unknown-linux-gnu.tar.gz" -C image
+            mv "image/albedo-core-$VERSION-$arch-unknown-linux-gnu/albedo" "image/bin/$platform/albedo"
+          done
+          cp install/docker/Dockerfile.runtime image/Dockerfile
+          TAGS="ghcr.io/sen-bishal/albedo-core:$VERSION"
+          case "$VERSION" in *-*) ;; *) TAGS="$TAGS,ghcr.io/sen-bishal/albedo-core:latest" ;; esac
+          echo "TAGS=$TAGS" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      # Before anything is pushed: the amd64 image starts and is the albedo we
+      # built.
+      - name: Check the amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: image
+          platforms: linux/amd64
+          load: true
+          tags: albedo-runtime-check:${{ env.VERSION }}
+      - name: Run it
+        run: |
+          ACTUAL=$(docker run --rm "albedo-runtime-check:$VERSION" albedo --version)
+          [ "$ACTUAL" = "albedo $VERSION" ] || { echo "::error::image says '$ACTUAL'"; exit 1; }
+
+      - name: Log in to GHCR
+        if: github.ref_type == 'tag' && github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build both platforms (push on a tag)
+        uses: docker/build-push-action@v6
+        with:
+          context: image
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.ref_type == 'tag' && github.event_name == 'push' }}
+          tags: ${{ env.TAGS }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/Sen-Bishal/albedo-core
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.licenses=MIT
+
+  # macOS, Intel and Apple Silicon, each on its own runner (no cross toolchain
+  # for ring). Same version check, smoke and packaging as Linux. Unsigned and
+  # not notarised: Gatekeeper quarantines a browser download; install.sh
+  # downloads with curl, which sets no quarantine flag.
+  build-macos:
+    name: Build · ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Check the tag matches the crate version
+        shell: bash
+        run: |
+          CRATE=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "$CRATE" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $CRATE"
+            exit 1
+          fi
+          echo "VERSION=$CRATE" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --release --locked -p albedo-server --bin albedo
+
+      - name: Smoke test and generate completions
+        shell: bash
+        run: |
+          BIN="$PWD/target/release/albedo"
+          ACTUAL=$("$BIN" --version)
+          if [ "$ACTUAL" != "albedo $VERSION" ]; then
+            echo "::error::the binary reports '$ACTUAL', expected 'albedo $VERSION'"
+            exit 1
+          fi
+          mkdir -p stage/completions
+          "$BIN" completions bash       > stage/completions/albedo.bash
+          "$BIN" completions zsh        > stage/completions/_albedo
+          "$BIN" completions fish       > stage/completions/albedo.fish
+          "$BIN" completions powershell > stage/completions/_albedo.ps1
+
+      # The binary we ship must serve: a fresh app, shipped as one file, takes a
+      # form over HTTP, before and after a restart.
+      - name: Serve smoke
+        shell: bash
+        run: SKIP_DOCKER=1 bash scripts/ci/deploy-smoke.sh target/release/albedo
+
+      - name: Package
+        shell: bash
+        run: |
+          NAME="albedo-core-${VERSION}-${TARGET}"
+          mkdir -p "stage/$NAME" dist
+          cp target/release/albedo "stage/$NAME/albedo"
+          chmod 755 "stage/$NAME/albedo"
+          cp -R stage/completions "stage/$NAME/completions"
+          cp LICENSE.md README.md "stage/$NAME/"
+          tar -C stage -czf "dist/$NAME.tar.gz" "$NAME"
+          (cd dist && shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: albedo-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build · x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+
+      - name: Check the tag matches the crate version
+        shell: bash
+        run: |
+          CRATE=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "$CRATE" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $CRATE"
+            exit 1
+          fi
+          echo "VERSION=$CRATE" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --release --locked -p albedo-server --bin albedo
+
+      - name: Smoke test and generate completions
+        shell: bash
+        run: |
+          BIN="$PWD/target/release/albedo.exe"
+          ACTUAL=$("$BIN" --version | tr -d '\r')
+          if [ "$ACTUAL" != "albedo $VERSION" ]; then
+            echo "::error::the binary reports '$ACTUAL', expected 'albedo $VERSION'"
+            exit 1
+          fi
+          export ALBEDO_NO_TUI=1 NO_COLOR=1
+          SMOKE="$RUNNER_TEMP/albedo-smoke"
+          "$BIN" init "$SMOKE/app"
+          (cd "$SMOKE/app" && "$BIN" test && "$BIN" build)
+          mkdir -p stage/completions
+          "$BIN" completions bash       > stage/completions/albedo.bash
+          "$BIN" completions zsh        > stage/completions/_albedo
+          "$BIN" completions fish       > stage/completions/albedo.fish
+          "$BIN" completions powershell > stage/completions/_albedo.ps1
+
+      - name: Install WiX Toolset
+        run: dotnet tool install --global wix --version 5.0.2
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "albedo-core-$env:VERSION-$env:TARGET"
+          $bin  = "target/release/albedo.exe"
+          New-Item -ItemType Directory -Force -Path "stage/$name", dist | Out-Null
+          Copy-Item $bin "stage/$name/albedo.exe"
+          Copy-Item -Recurse stage/completions "stage/$name/completions"
+          Copy-Item LICENSE.md, README.md "stage/$name/"
+          Compress-Archive -Path "stage/$name" -DestinationPath "dist/$name.zip" -Force
+          # An MSI version is numbers only (WIX1148: a label such as -rc.1
+          # makes Windows Installer's upgrade behaviour undefined), so the MSI
+          # carries 1.1.0 for 1.1.0-rc.1; the file name keeps the full version.
+          $msiVersion = ($env:VERSION -split '[-+]', 2)[0]
+          wix build installer/windows/AlBDO.wxs `
+            -arch x64 `
+            -d "Version=$msiVersion" `
+            -d "BinaryPath=$((Resolve-Path $bin).Path)" `
+            -o "dist/albedo-core-$env:VERSION-x64.msi"
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+          Remove-Item dist/*.wixpdb -ErrorAction SilentlyContinue
+          Get-ChildItem dist -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)" | Out-File -Encoding ascii "$($_.FullName).sha256"
+          }
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: albedo-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release (draft)
+    needs: [build-linux, build-macos, build-windows, image]
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          # Only the archives: the image job's build step also uploads
+          # `*.dockerbuild` records, which fail to download here (v1.1.0-rc.1,
+          # 11 Dec 2026) and are not release assets.
+          pattern: albedo-*
+          path: dist/
+          merge-multiple: true
+
+      # One file the install scripts verify every download against. Each
+      # archive keeps its own .sha256 beside it as well.
+      - name: SHA256SUMS and install scripts
+        shell: bash
+        run: |
+          cp install/install.sh install/install.ps1 dist/
+          (cd dist && for file in *; do [ "$file" = SHA256SUMS ] || sha256sum -- "$file"; done > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Create GitHub release (draft)
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          draft: true
+          # `releases/latest`, and so the install command without a version,
+          # only ever means a full release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          name: ALB'DO Core ${{ github.ref_name }}
+          body_path: release-notes/${{ github.ref_name }}.md

@@ -1,0 +1,25 @@
+node_modules/
+dist/
+.albedo/
+.env
+.env.local
+*.log
+.DS_Store
+
+# Runtime state. The server writes these into your project while it runs.
+# None of it is source code, and some of it is secret.
+#
+# The certificate store for `albedo serve --domain`: your ACME account key and
+# your site's TLS private key.
+.albedo-acme/
+# A shipped binary, its unfinished download, and the directory it unpacks
+# into on first run.
+*.albedo-bin
+*.albedo-bin.exe
+*.albedo-bin.partial
+.albedo-app-*/
+# The incremental build cache.
+.albedo-cache/
+
+# Un-ignore index.html (needed for scaffold)
+!index.html
