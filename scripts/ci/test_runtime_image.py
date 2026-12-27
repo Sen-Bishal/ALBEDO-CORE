@@ -161,7 +161,7 @@ class RuntimeImageContractTests(unittest.TestCase):
             self.assertIn("target: " + target + "-unknown-linux-gnu\n            runner: " + runner, linux)
         self.assertLess(linux.index("name: Serve smoke"), linux.index("name: Package"))
         self.assertIn("needs: [build-linux]", job_text("image"))
-        self.assertIn("needs: [build-linux, build-macos, build-windows, image]", job_text("release"))
+        self.assertIn("needs: [build-linux, build-windows, image]", job_text("release"))
 
     def test_platforms_permissions_and_checks_precede_publication(self):
         image = job_text("image")

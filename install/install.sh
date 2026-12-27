@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install albedo on Linux or macOS.
+# Install albedo on Linux.
 #
 #   curl -fsSL https://github.com/Sen-Bishal/albedo-core/releases/latest/download/install.sh | sh
 #   curl -fsSL .../install.sh | ALBEDO_VERSION=v1.1.0-rc.3 sh     # a pre-release
@@ -30,7 +30,7 @@ die() { printf 'albedo install: error: %s\n' "$*" >&2; exit 1; }
 
 case "$(uname -s)" in
   Linux) os=unknown-linux-gnu ;;
-  Darwin) os=apple-darwin ;;
+  Darwin) die "there is no macOS build yet; see $REPO_RELEASES" ;;
   *) die "unsupported system $(uname -s); see $REPO_RELEASES" ;;
 esac
 case "$(uname -m)" in

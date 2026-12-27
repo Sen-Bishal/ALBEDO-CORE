@@ -135,14 +135,19 @@ exec "$REAL_CURL" -fsSL -o "$3" "$LOCAL_SERVER/$(basename "$4")"
     def test_supported_platform_selection(self):
         for system, arch, target in [
             ("Linux", "aarch64", "aarch64-unknown-linux-gnu"),
-            ("Darwin", "arm64", "aarch64-apple-darwin"),
-            ("Darwin", "x86_64", "x86_64-apple-darwin"),
+            ("Linux", "x86_64", "x86_64-unknown-linux-gnu"),
         ]:
             with self.subTest(target=target):
                 self.archive(target=target)
                 result = self.install(system=system, arch=arch)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(target, result.stdout)
+
+    def test_macos_is_refused_by_name(self):
+        self.archive()
+        result = self.install(system="Darwin", arch="arm64")
+        self.assert_refused(result)
+        self.assertIn("no macOS build yet", result.stderr)
 
     def test_tampered_archive_never_installs(self):
         archive = self.archive()
@@ -165,7 +170,7 @@ exec "$REAL_CURL" -fsSL -o "$3" "$LOCAL_SERVER/$(basename "$4")"
 
     def test_missing_target_preserves_old_binary(self):
         old = self.old_install()
-        self.archive(target="aarch64-apple-darwin")
+        self.archive(target="aarch64-unknown-linux-gnu")
         self.assert_refused(self.install(), old)
 
     def test_missing_archive_preserves_old_binary(self):

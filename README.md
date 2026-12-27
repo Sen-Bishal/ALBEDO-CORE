@@ -17,6 +17,9 @@ supported is listed under [Limitations](#limitations), and the build refuses a
 configuration that would depend on it rather than shipping something that
 silently does nothing.
 
+New here, or not a developer? The [developer's note](./DEVELOPERS_NOTE.md) says in plain
+words what this is for, where it started and where it is going.
+
 ---
 
 ## Install
@@ -24,7 +27,7 @@ silently does nothing.
 One command picks the build for your machine, checks it against the release's
 `SHA256SUMS`, and puts `albedo` on your `PATH`. No admin rights, no telemetry.
 
-Linux and macOS:
+Linux:
 
 ```sh
 curl -fsSL https://github.com/Sen-Bishal/albedo-core/releases/latest/download/install.sh | sh
@@ -56,12 +59,8 @@ Or download a file from the
 | Windows x64 | `albedo-core-<version>-x64.msi` (per-user installer, adds `albedo` to `PATH`) or the `.zip` |
 | Linux x64 | `albedo-core-<version>-x86_64-unknown-linux-gnu.tar.gz` (glibc 2.35+: Ubuntu 22.04, Debian 12 or newer) |
 | Linux arm64 | `albedo-core-<version>-aarch64-unknown-linux-gnu.tar.gz` (same glibc floor) |
-| macOS (Apple Silicon) | `albedo-core-<version>-aarch64-apple-darwin.tar.gz` |
-| macOS (Intel) | `albedo-core-<version>-x86_64-apple-darwin.tar.gz` |
 
-macOS builds are not signed or notarised. The install script is not affected; a
-file downloaded in a browser needs `xattr -d com.apple.quarantine albedo`
-before it runs.
+There is no macOS build yet.
 
 Docker: `ghcr.io/sen-bishal/albedo-core:<version>` (linux/amd64 and linux/arm64) is
 the runtime image `albedo ship --target docker` builds on.

@@ -1,7 +1,7 @@
 name: Release
 
-# A release is a tag. `v1.2.3` builds `albedo` 1.2.3 for Windows x64, Linux
-# x64 and arm64, and macOS Intel and Apple Silicon, pushes the runtime image to
+# A release is a tag. `v1.2.3` builds `albedo` 1.2.3 for Windows x64 and
+# Linux x64 and arm64, pushes the runtime image to
 # GHCR, and opens a DRAFT pre-release with the archives attached; publishing it
 # is a human decision.
 #
@@ -104,7 +104,8 @@ jobs:
           "$BIN" completions fish       > stage/completions/albedo.fish
           "$BIN" completions powershell > stage/completions/_albedo.ps1
 
-      # The binary we ship must serve, not only build: see build-macos.
+      # The binary we ship must serve: a fresh app, shipped as one file, takes a
+      # form over HTTP, before and after a restart.
       - name: Serve smoke
         shell: bash
         run: |
@@ -215,86 +216,6 @@ jobs:
             org.opencontainers.image.version=${{ env.VERSION }}
             org.opencontainers.image.licenses=MIT
 
-  # macOS, Intel and Apple Silicon, each on its own runner (no cross toolchain
-  # for ring). Same version check, smoke and packaging as Linux. Unsigned and
-  # not notarised: Gatekeeper quarantines a browser download; install.sh
-  # downloads with curl, which sets no quarantine flag.
-  build-macos:
-    name: Build · ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-          - target: aarch64-apple-darwin
-            runner: macos-15
-    env:
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      - name: Check the tag matches the crate version
-        shell: bash
-        run: |
-          CRATE=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "$CRATE" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $CRATE"
-            exit 1
-          fi
-          echo "VERSION=$CRATE" >> "$GITHUB_ENV"
-
-      - name: Build
-        run: cargo build --release --locked -p albedo-server --bin albedo
-
-      - name: Smoke test and generate completions
-        shell: bash
-        run: |
-          BIN="$PWD/target/release/albedo"
-          ACTUAL=$("$BIN" --version)
-          if [ "$ACTUAL" != "albedo $VERSION" ]; then
-            echo "::error::the binary reports '$ACTUAL', expected 'albedo $VERSION'"
-            exit 1
-          fi
-          mkdir -p stage/completions
-          "$BIN" completions bash       > stage/completions/albedo.bash
-          "$BIN" completions zsh        > stage/completions/_albedo
-          "$BIN" completions fish       > stage/completions/albedo.fish
-          "$BIN" completions powershell > stage/completions/_albedo.ps1
-
-      # The binary we ship must serve: a fresh app, shipped as one file, takes a
-      # form over HTTP, before and after a restart.
-      - name: Serve smoke
-        shell: bash
-        run: SKIP_DOCKER=1 bash scripts/ci/deploy-smoke.sh target/release/albedo
-
-      - name: Package
-        shell: bash
-        run: |
-          NAME="albedo-core-${VERSION}-${TARGET}"
-          mkdir -p "stage/$NAME" dist
-          cp target/release/albedo "stage/$NAME/albedo"
-          chmod 755 "stage/$NAME/albedo"
-          cp -R stage/completions "stage/$NAME/completions"
-          cp LICENSE.md README.md "stage/$NAME/"
-          tar -C stage -czf "dist/$NAME.tar.gz" "$NAME"
-          (cd dist && shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
-
-      - name: Upload
-        uses: actions/upload-artifact@v4
-        with:
-          name: albedo-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
-
   build-windows:
     name: Build · x86_64-pc-windows-msvc
     runs-on: windows-latest
@@ -380,7 +301,7 @@ jobs:
 
   release:
     name: Publish release (draft)
-    needs: [build-linux, build-macos, build-windows, image]
+    needs: [build-linux, build-windows, image]
     if: github.ref_type == 'tag' && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:

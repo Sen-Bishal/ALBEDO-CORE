@@ -21,8 +21,6 @@ body:
       options:
         - Linux x64
         - Linux arm64
-        - macOS (Apple Silicon)
-        - macOS (Intel)
         - Windows x64
         - Docker image
     validations:

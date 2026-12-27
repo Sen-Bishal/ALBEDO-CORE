@@ -62,23 +62,20 @@ class WorkflowContractTests(unittest.TestCase):
         with WORKFLOW.open(encoding="utf-8") as source:
             self.assertIn("jobs", yaml.safe_load(source))
 
-    def test_macos_architectures_and_smoke_precede_packaging(self):
-        job = job_text("build-macos")
-        self.assertIn("target: x86_64-apple-darwin\n            runner: macos-15-intel", job)
-        self.assertIn("target: aarch64-apple-darwin\n            runner: macos-15", job)
-        self.assertIn("fail-fast: false", job)
-        self.assertEqual(run_block("build-linux", "Check the tag matches the crate version"),
-                         run_block("build-macos", "Check the tag matches the crate version"))
+    def test_linux_architectures_and_smoke_precede_packaging(self):
+        job = job_text("build-linux")
+        self.assertIn("x86_64-unknown-linux-gnu", job)
+        self.assertIn("aarch64-unknown-linux-gnu", job)
         self.assertIn("SKIP_DOCKER=1 bash scripts/ci/deploy-smoke.sh target/release/albedo",
-                      run_block("build-macos", "Serve smoke"))
+                      run_block("build-linux", "Serve smoke"))
         self.assertLess(job.index("name: Serve smoke"), job.index("name: Package"))
         self.assertIn("cargo build --release --locked -p albedo-server --bin albedo",
-                      run_block("build-macos", "Build"))
+                      run_block("build-linux", "Build"))
 
     def test_publication_is_tag_only_and_draft(self):
         job = job_text("release")
         self.assertIn("if: github.ref_type == 'tag'", job)
-        self.assertIn("needs: [build-linux, build-macos, build-windows, image]", job)
+        self.assertIn("needs: [build-linux, build-windows, image]", job)
         self.assertIn("draft: true", job)
         self.assertIn("files: dist/*", job)
         self.assertIn("prerelease: ${{ contains(github.ref_name, '-') }}", job)
@@ -87,10 +84,9 @@ class WorkflowContractTests(unittest.TestCase):
     def test_this_version_has_release_notes(self):
         version = re.search(r'^version\s*=\s*"(.+)"', (ROOT / "Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)
         notes = (ROOT / f"release-notes/v{version}.md").read_text(encoding="utf-8")
-        self.assertIn("not signed or notarised", notes)
+        self.assertIn("not signed", notes)
         for target in ("x86_64-pc-windows-msvc.zip", "x64.msi", "x86_64-unknown-linux-gnu.tar.gz",
-                       "aarch64-unknown-linux-gnu.tar.gz", "x86_64-apple-darwin.tar.gz",
-                       "aarch64-apple-darwin.tar.gz"):
+                       "aarch64-unknown-linux-gnu.tar.gz"):
             self.assertIn(f"albedo-core-{version}-{target}", notes)
 
 
@@ -118,7 +114,7 @@ case "$1" in
   --version) printf 'albedo %s\n' "$FAKE_VERSION" ;;
   completions) [ "$2" != "$FAIL_COMPLETION" ]; printf 'completion for %s\n' "$2" ;;
   init) mkdir -p "$2" ;;
-  build) : ;;
+  build|test) : ;;
   *) exit 9 ;;
 esac
 ''')
@@ -127,7 +123,7 @@ esac
 
     def test_tag_check_rejects_mismatch_and_accepts_rehearsal(self):
         (self.work / "Cargo.toml").write_text('[package]\nversion = "1.2.3"\n')
-        for job in ("build-linux", "build-macos", "build-windows"):
+        for job in ("build-linux", "build-windows"):
             for kind, ref, accepted in (("tag", "v9.9.9", False),
                                         ("tag", "v1.2.3", True),
                                         ("branch", "main", True)):
@@ -143,37 +139,37 @@ esac
                     else:
                         self.assertFalse(output.exists())
 
-    def test_macos_smoke_rejects_wrong_version_and_failed_completions(self):
+    def test_linux_smoke_rejects_wrong_version_and_failed_completions(self):
         self.fake_binary()
         for version, failure, accepted in (("9.9.9", "", False),
                                             ("1.2.3", "fish", False),
                                             ("1.2.3", "", True)):
             with self.subTest(version=version, failure=failure):
-                result = self.run_step("build-macos", "Smoke test and generate completions",
+                result = self.run_step("build-linux", "Smoke test and generate completions",
                                        VERSION="1.2.3", FAKE_VERSION=version,
                                        FAIL_COMPLETION=failure)
                 self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
         for name in ("albedo.bash", "_albedo", "albedo.fish", "_albedo.ps1"):
             self.assertTrue((self.work / "stage/completions" / name).stat().st_size)
 
-    def test_macos_smoke_rejects_failed_version_command_with_matching_output(self):
+    def test_linux_smoke_rejects_failed_version_command_with_matching_output(self):
         binary = self.fake_binary()
         binary.write_bytes(b'#!/bin/sh\nprintf "albedo 1.2.3\\n"\nexit 23\n')
-        result = self.run_step("build-macos", "Smoke test and generate completions",
+        result = self.run_step("build-linux", "Smoke test and generate completions",
                                VERSION="1.2.3")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((self.work / "stage/completions").exists())
 
-    def test_macos_smoke_rejects_each_failed_completion(self):
+    def test_linux_smoke_rejects_each_failed_completion(self):
         self.fake_binary()
         for completion in ("bash", "zsh", "fish", "powershell"):
             with self.subTest(completion=completion):
-                result = self.run_step("build-macos", "Smoke test and generate completions",
+                result = self.run_step("build-linux", "Smoke test and generate completions",
                                        VERSION="1.2.3", FAKE_VERSION="1.2.3",
                                        FAIL_COMPLETION=completion)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_macos_packages_both_targets_with_matching_checksum_and_contents(self):
+    def test_linux_packages_both_targets_with_matching_checksum_and_contents(self):
         self.fake_binary()
         for document in ("LICENSE.md", "README.md"):
             (self.work / document).write_text(document)
@@ -181,9 +177,9 @@ esac
         completions.mkdir(parents=True)
         for name in ("albedo.bash", "_albedo", "albedo.fish", "_albedo.ps1"):
             (completions / name).write_text(name)
-        for target in ("x86_64-apple-darwin", "aarch64-apple-darwin"):
+        for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
             with self.subTest(target=target):
-                result = self.run_step("build-macos", "Package", VERSION="1.2.3", TARGET=target)
+                result = self.run_step("build-linux", "Package", VERSION="1.2.3", TARGET=target)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 name = "albedo-core-1.2.3-" + target
                 archive = self.work / "dist" / (name + ".tar.gz")
@@ -207,8 +203,7 @@ esac
         install.mkdir()
         for filename in ("install.sh", "install.ps1"):
             shutil.copyfile(ROOT / "install" / filename, install / filename)
-        targets = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
-                   "x86_64-apple-darwin", "aarch64-apple-darwin")
+        targets = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
         assets = ["albedo-core-1.2.3-" + target + ".tar.gz" for target in targets]
         assets += ["albedo-core-1.2.3-x86_64-pc-windows-msvc.zip", "albedo-core-1.2.3-x64.msi"]
         for filename in assets:
@@ -228,11 +223,11 @@ esac
 
     def test_publish_checksums_all_archives_and_installer_scripts(self):
         _, sums = self.publish_fixture()
-        self.assertGreaterEqual(len(sums), 8)
+        self.assertGreaterEqual(len(sums), 6)
         self.assertIn("install.sh", sums)
         self.assertIn("install.ps1", sums)
-        self.assertIn("albedo-core-1.2.3-aarch64-apple-darwin.tar.gz", sums)
-        self.assertIn("albedo-core-1.2.3-x86_64-apple-darwin.tar.gz", sums)
+        self.assertIn("albedo-core-1.2.3-aarch64-unknown-linux-gnu.tar.gz", sums)
+        self.assertIn("albedo-core-1.2.3-x86_64-unknown-linux-gnu.tar.gz", sums)
 
     def test_publish_checksums_every_attached_asset_except_itself(self):
         dist, sums = self.publish_fixture()

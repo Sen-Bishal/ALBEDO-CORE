@@ -35,7 +35,7 @@ RUSTUP_TOOLCHAIN=stable cargo test -p dom-render-compiler --no-fail-fast
 RUSTUP_TOOLCHAIN=stable cargo test -p albedo-server --no-fail-fast
 ```
 
-Tests gate on Linux, Windows and macOS. CI also builds the release binary inside
+Tests gate on Linux and Windows. CI also builds the release binary inside
 Debian 12 and runs a deploy smoke test (`ship`, serve, send a form, restart, send another).
 
 Clippy runs too, but it is **advisory** until existing lint debt is cleared:
@@ -89,7 +89,7 @@ chmod +x .hooks/pre-commit    # Linux and macOS
 A release is a tag. Maintainers bump `version` in the root `Cargo.toml` and push
 `vX.Y.Z` with the same number, with `release-notes/vX.Y.Z.md` written: it is the
 text of the release page. [`release.yml`](./.github/workflows/release.yml)
-builds Windows x64, Linux x64 and arm64, and macOS Intel and Apple Silicon,
+builds Windows x64 and Linux x64 and arm64,
 smoke-tests each binary, builds the MSI, pushes the runtime image to GHCR and
 opens a **draft** release. Publishing it is a maintainer's decision.
 
