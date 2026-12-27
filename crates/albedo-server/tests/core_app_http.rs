@@ -456,7 +456,10 @@ async fn an_app_with_outside_data_and_outside_accounts_needs_nothing_here() {
 
     // A token that ran out, one that was altered, and one from another key.
     let stale = login.token("ana", -5);
-    let altered = format!("{}x{}", &ana[..ana.len() - 9], &ana[ana.len() - 8..]);
+    // Never the character already there, or the "altered" token is the real one.
+    let at = ana.len() - 9;
+    let other = if ana.as_bytes()[at] == b'x' { 'y' } else { 'x' };
+    let altered = format!("{}{other}{}", &ana[..at], &ana[at + 1..]);
     let forged = Login::new().token("ana", 600);
     for bad in [stale, altered, forged] {
         let (_, _, html) = page("/me", format!("acme-token={bad}")).await;
