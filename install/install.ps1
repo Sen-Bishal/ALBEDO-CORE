@@ -1,7 +1,7 @@
 # Install albedo on Windows x64.
 #
 #   irm https://github.com/Sen-Bishal/albedo-core/releases/latest/download/install.ps1 | iex
-#   $env:ALBEDO_VERSION = "v1.1.0-rc.4"; irm .../install.ps1 | iex     # a pre-release
+#   $env:ALBEDO_VERSION = "v1.1.0-rc.5"; irm .../install.ps1 | iex     # a pre-release
 #
 # Downloads the Windows zip from the release, checks it against the release's
 # SHA256SUMS, refuses on any mismatch, puts albedo.exe in

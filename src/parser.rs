@@ -110,6 +110,7 @@ impl ComponentParser {
                 is_interactive: false,
                 is_client_interactive: false,
                 state_escapes: false,
+                is_async: false,
                 // A module-only node is never rendered, so it has no render to
                 // be request-scoped.
                 reads_principal: false,
@@ -411,6 +412,9 @@ pub struct ParsedComponent {
     /// to escape", **not** "proven local": see [`is_escape_call`] for why the
     /// unknown case must round toward Tier C.
     pub state_escapes: bool,
+    /// The component function itself is `async`, as opposed to calling something
+    /// that is. No browser can run one.
+    pub is_async: bool,
     /// AUTH § 3 · this component names `user`, so the render needs the
     /// request's principal. See [`scan_reads_principal`].
     pub reads_principal: bool,
@@ -493,6 +497,7 @@ impl ComponentVisitor {
     fn analyze_function(&self, function: &Function) -> ComponentAnalysis {
         let mut collector = EffectCollector::default();
         if function.is_async {
+            collector.is_async = true;
             collector.profile.asynchronous = true;
         }
         let params: Vec<Pat> = function.params.iter().map(|p| p.pat.clone()).collect();
@@ -519,6 +524,7 @@ impl ComponentVisitor {
     fn analyze_arrow(&self, arrow: &ArrowExpr) -> ComponentAnalysis {
         let mut collector = EffectCollector::default();
         if arrow.is_async {
+            collector.is_async = true;
             collector.profile.asynchronous = true;
         }
         let mut body_stmts: Vec<Stmt> = Vec::new();
@@ -581,6 +587,7 @@ impl ComponentVisitor {
             is_interactive: analysis.is_interactive,
             is_client_interactive: analysis.is_client_interactive,
             state_escapes: analysis.state_escapes,
+            is_async: analysis.is_async,
             reads_principal: analysis.reads_principal,
             reads_route_params: analysis.reads_route_params,
             reads_query: analysis.reads_query,
@@ -797,6 +804,7 @@ impl Visit for ComponentVisitor {
                 comp.is_client_interactive =
                     comp.is_client_interactive || analysis.is_client_interactive;
                 comp.state_escapes = comp.state_escapes || analysis.state_escapes;
+                comp.is_async = comp.is_async || analysis.is_async;
                 comp.references.extend(analysis.references);
                 comp.references.sort();
                 comp.references.dedup();
@@ -818,6 +826,8 @@ struct ComponentAnalysis {
     /// This component's state is **proven** to escape the client — see
     /// [`is_escape_call`] and `Component::state_escapes`.
     state_escapes: bool,
+    /// See [`ParsedComponent::is_async`].
+    is_async: bool,
     /// This component reads the request's principal — see
     /// [`scan_reads_principal`]. Like `state_escapes` this is a fact read off
     /// the AST rather than a heuristic, which is the distinction
@@ -1015,6 +1025,8 @@ impl Visit for ReferenceCollector {
 #[derive(Default)]
 struct EffectCollector {
     profile: EffectProfile,
+    /// The component function itself is `async`.
+    is_async: bool,
     /// Per-component map: local function/const name -> client-safe (its body
     /// reaches no server boundary, transitively via other locals). Primed from
     /// the component body before the main walk so handler references such as
@@ -1042,13 +1054,16 @@ struct EffectCollector {
 
 impl EffectCollector {
     fn finish(self) -> ComponentAnalysis {
+        // An async component's hooks are read on the server: no browser runs it.
+        let client_state = self.profile.hooks && !self.is_async;
         let needs_browser =
-            self.effect_hook || (!self.escapes && (self.profile.hooks || self.has_client_handler));
+            self.effect_hook || (!self.escapes && (client_state || self.has_client_handler));
         ComponentAnalysis {
             profile: self.profile,
             is_interactive: self.has_handler,
             is_client_interactive: self.has_client_handler,
             state_escapes: self.escapes,
+            is_async: self.is_async,
             // Filled by `scan_reads_principal` at the call site. It is a separate
             // walk on purpose: this collector deliberately does *not* descend
             // into `on*` handler closures (their effects run at interaction

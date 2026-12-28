@@ -25,11 +25,11 @@
 //! * **the module spec** — baked per module by this pass, in the project-relative form the compiled
 //!   project keys on (an absolute path would make the ids machine-dependent and break build
 //!   reproducibility).
-//! * **a pre-order counter** — and this is the part that falls out for free. JSX compiles to nested
-//!   `h(type, props, ...children)` calls, and JS evaluates arguments left to right, so a parent's
-//!   props object is constructed *before* any child's `h(…)` call runs. Injecting the counter bump
-//!   into the props object therefore numbers elements in exactly the pre-order the Rust renderer
-//!   uses when it allocates "BEFORE children render".
+//! * **a pre-order counter, one per file** — and this is the part that falls out for free. JSX
+//!   compiles to nested `h(type, props, ...children)` calls, and JS evaluates arguments left to
+//!   right, so a parent's props object is constructed *before* any child's `h(…)` call runs.
+//!   Injecting the counter bump into the props object therefore numbers elements in exactly the
+//!   pre-order the Rust renderer uses when it allocates "BEFORE children render".
 //!
 //! A bottom-up stamp inside `h()` itself cannot do this: by the time `h` is
 //! called its children are already stringified, so the parent would be numbered
@@ -66,7 +66,7 @@ use swc_ecma_visit::{VisitMut, VisitMutWith};
 const ALBEDO_ID_ATTR: &str = "data-albedo-id";
 
 /// The per-render allocator installed by the `QuickJS` bootstrap. Takes the
-/// module spec, returns the next id and advances the shared counter.
+/// module spec, returns the next id and advances that file's counter.
 pub const STABLE_ID_FN: &str = "__albedo_stable_id";
 
 /// Stamp every host element in `module` with an id call keyed to `module_spec`.

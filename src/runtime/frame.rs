@@ -503,6 +503,7 @@ mod tests {
             is_interactive: false,
             is_client_interactive: false,
             state_escapes: false,
+            is_async: false,
             reads_principal: false,
             reads_route_params: false,
             reads_query: false,

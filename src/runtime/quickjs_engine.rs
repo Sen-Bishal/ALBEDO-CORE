@@ -1143,7 +1143,7 @@ impl QuickJsEngine {
             // one is already settled. One that can go no further yields
             // `WouldBlock`: with calls staged that is a suspension, without them
             // a loud render error.
-            match journal_json {
+            let ended = match journal_json {
                 Some(journal) => {
                     let web = WebPass::open(&ctx, origin, &random, scope).map_err(|err| {
                         RuntimeError::render(format!(
@@ -1159,7 +1159,15 @@ impl QuickJsEngine {
                     diverged: None,
                     set_cookies: Vec::new(),
                 }),
-            }
+            };
+            // However it ended: this request's seed must not reach the next one.
+            globals
+                .get::<_, Function>("__ALBEDO_END_RENDER")
+                .and_then(|end| end.call::<(), ()>(()))
+                .map_err(|err| {
+                    RuntimeError::render(format!("could not end the render of '{entry}': {err}"))
+                })?;
+            ended
         });
         let eval_ms = eval_start.elapsed().as_millis();
 
@@ -2220,6 +2228,7 @@ globalThis.__ALBEDO_RENDER_COMPONENT = function(entry, propsJson, hostJson) {{
     if (typeof globalThis.__albedo_reset_context === 'function') {{
       globalThis.__albedo_reset_context();
     }}
+    globalThis.__albedo_begin_async();
     const __albedo_record = globalThis.__ALBEDO_MODULES[entry];
     const __albedo_has_own = Object.prototype.hasOwnProperty;
     const __albedo_is_record = function(candidate) {{
@@ -2241,18 +2250,21 @@ globalThis.__ALBEDO_RENDER_COMPONENT = function(entry, propsJson, hostJson) {{
       throw new Error('{INVALID_ENTRY_EXPORT_MARKER}' + entry);
     }}
     const __albedo_props = JSON.parse(propsJson);
-    const __albedo_value = (typeof __albedo_component === 'function')
+    let __albedo_value = (typeof __albedo_component === 'function')
       ? __albedo_component(__albedo_props, globalThis.__albedo_require)
       : __albedo_component;
     // An async server component (or any thenable-returning render) is awaited on
     // the server: hand the Promise back to the host, which drives the QuickJS job
-    // queue to resolution (see `render_component_inner`). The host-seed reset in
-    // `finally` stays correct — hooks run during the synchronous prefix, before
-    // the component's first `await`, so the seed is consumed before this returns.
-    // Synchronous components keep the fast path: a plain string envelope.
-    if (__albedo_value !== null
-        && (typeof __albedo_value === 'object' || typeof __albedo_value === 'function')
-        && typeof __albedo_value.then === 'function') {{
+    // queue to resolution (see `render_component_inner`). The same goes for a
+    // synchronous page that used an async component, which left a place in the
+    // markup to fill in. Everything else keeps the fast path: a plain string
+    // envelope.
+    if (globalThis.__albedo_is_thenable(__albedo_value)) {{
+      __albedo_value = __albedo_value.then(globalThis.__albedo_fill_async);
+    }} else {{
+      __albedo_value = globalThis.__albedo_fill_async(__albedo_value);
+    }}
+    if (globalThis.__albedo_is_thenable(__albedo_value)) {{
       return __albedo_value.then(
         function(__albedo_resolved) {{
           return __albedo_envelope_ok(String(__albedo_resolved));
@@ -2269,10 +2281,17 @@ globalThis.__ALBEDO_RENDER_COMPONENT = function(entry, propsJson, hostJson) {{
   }} catch (err) {{
     const message = (err && typeof err.message === 'string') ? err.message : String(err);
     return __albedo_envelope_err(message);
-  }} finally {{
-    // Never let one render's host seed leak into the next render on this engine.
-    globalThis.__ALBEDO_HOST = null;
   }}
+}};
+
+// Drop what one render was given, so none of it reaches the next one on this
+// engine. The host calls it, once the job queue is empty: an async component is
+// still drawing after `__ALBEDO_RENDER_COMPONENT` returns, and one that waits on
+// a call never settles on this pass.
+globalThis.__ALBEDO_END_RENDER = function() {{
+  globalThis.__ALBEDO_HOST = null;
+  globalThis.__albedo_reset_context();
+  globalThis.__albedo_reset_async();
 }};
 
 // Gate 2 · B slice 3 — evaluate a route module's `generateMetadata(props)`
@@ -3281,6 +3300,11 @@ if (typeof globalThis.h !== 'function') {
       out.push(value);
       return;
     }
+    // An async component, or a promise used as a child: it holds its place.
+    if (__albedo_is_thenable(value)) {
+      out.push(__albedo_async_place(value));
+      return;
+    }
     // Plain user value (string, number, …) — escape before embedding in HTML.
     out.push(new AlbedoHtml(__albedo_escape_text(String(value))));
   };
@@ -3301,6 +3325,81 @@ if (typeof globalThis.h !== 'function') {
     return new AlbedoHtml(out.join(''));
   };
 
+  // ── Async components as children ─────────────────────────────────────────
+  //
+  // `h` returns finished markup, and an async component has none yet. It is
+  // called where it stands — so it reads its context and takes its hook indexes
+  // in document order, and siblings' calls go out together — and leaves a
+  // place, which `__albedo_fill_async` replaces once every component settled.
+  //
+  // A place opens with a raw `<`, which nothing escaped can contain: a visitor's
+  // text never stands in for one.
+  const __albedo_is_thenable = function(value) {
+    return value !== null && (typeof value === 'object' || typeof value === 'function')
+      && typeof value.then === 'function';
+  };
+  globalThis.__albedo_is_thenable = __albedo_is_thenable;
+
+  // This render's places, in the order they were left; null between renders.
+  let __albedo_async_places = null;
+  const __albedo_place_mark = '<\u0000albedo-async:';
+  const __albedo_hold_place = function(place) {
+    __albedo_async_places.push(place);
+    return __albedo_place_mark + (__albedo_async_places.length - 1) + '>';
+  };
+  const __albedo_async_place = function(promise) {
+    if (__albedo_async_places === null) {
+      throw new Error('[albedo] an async component was used outside a render, for example in a '
+        + 'constant at the top of a file. Use it inside a component.');
+    }
+    const place = { html: '', failed: false, error: undefined, settled: null };
+    // Both outcomes are taken here, so a component that fails while an earlier
+    // one is still waiting is reported in its turn.
+    place.settled = promise.then(
+      function(value) { place.html = __albedo_force_children(value).v; }
+    ).then(undefined, function(err) { place.failed = true; place.error = err; });
+    return new AlbedoHtml(__albedo_hold_place(place));
+  };
+  // Markup worked out from a tag's children, once they are all there: at once
+  // when they already are.
+  const __albedo_with_children = function(inner, work) {
+    if (__albedo_async_places === null || inner.indexOf(__albedo_place_mark) === -1) {
+      return work(inner);
+    }
+    return __albedo_hold_place({ inner: inner, work: work, settled: null });
+  };
+  const __albedo_fill = function(html) {
+    if (html.indexOf(__albedo_place_mark) === -1) {
+      return html;
+    }
+    return html.replace(/<\u0000albedo-async:(\d+)>/g, function(_, index) {
+      const place = __albedo_async_places[index];
+      return place.work ? place.work(__albedo_fill(place.inner)) : __albedo_fill(place.html);
+    });
+  };
+  globalThis.__albedo_begin_async = function() { __albedo_async_places = []; };
+  globalThis.__albedo_reset_async = function() { __albedo_async_places = null; };
+  // The page's markup with every place filled: the value itself when there are
+  // none, a promise otherwise.
+  globalThis.__albedo_fill_async = function(value) {
+    const html = String(value);
+    if (__albedo_async_places.length === 0) {
+      return html;
+    }
+    return (async function() {
+      // A component that settles may have left more places, so the length is
+      // read every time round.
+      for (let i = 0; i < __albedo_async_places.length; i++) {
+        const place = __albedo_async_places[i];
+        await place.settled;
+        if (place.failed) {
+          throw place.error;
+        }
+      }
+      return __albedo_fill(html);
+    })();
+  };
+
   // Context values currently in scope, keyed by context id, innermost last.
   //
   // A stack rather than a single value because Providers nest and siblings must
@@ -3313,6 +3412,33 @@ if (typeof globalThis.h !== 'function') {
   globalThis.__albedo_reset_context = function() {
     for (const key in __albedo_context_values) {
       delete __albedo_context_values[key];
+    }
+    for (const key in __albedo_context_over) {
+      delete __albedo_context_over[key];
+    }
+  };
+  // Contexts an async component was called under. Its Provider is over by the
+  // time it resumes, so a read from then on cannot be answered; filled from a
+  // job queued just before the call, which runs ahead of the resumption and
+  // after everything the current run draws outside the Provider.
+  const __albedo_context_over = Object.create(null);
+  const __albedo_AsyncFunction = (async function() {}).constructor;
+  const __albedo_note_context = function(type) {
+    if (!(type instanceof __albedo_AsyncFunction)) {
+      return;
+    }
+    const open = [];
+    for (const key in __albedo_context_values) {
+      if (__albedo_context_values[key].length > 0) {
+        open.push(key);
+      }
+    }
+    if (open.length > 0) {
+      Promise.resolve().then(function() {
+        for (const key of open) {
+          __albedo_context_over[key] = true;
+        }
+      });
     }
   };
   const __albedo_context_push = function(id, value) {
@@ -3332,6 +3458,11 @@ if (typeof globalThis.h !== 'function') {
     const stack = __albedo_context_values[String(id)];
     if (stack && stack.length > 0) {
       return { found: true, value: stack[stack.length - 1] };
+    }
+    if (__albedo_context_over[String(id)] === true) {
+      throw new Error('[albedo] a context was read inside an async component after it awaited, '
+        + 'where its Provider is no longer open. Read it with useContext before its first await '
+        + 'and pass the value down as a prop.');
     }
     return { found: false };
   };
@@ -3705,6 +3836,7 @@ if (typeof globalThis.h !== 'function') {
           __albedo_context_pop(contextId);
         }
       }
+      __albedo_note_context(type);
       return type(mergedProps);
     }
 
@@ -3795,7 +3927,9 @@ if (typeof globalThis.h !== 'function') {
     if (valueIsContent) {
       const value = safeProps.value ?? safeProps.defaultValue;
       if (value !== null && typeof value !== 'undefined') {
-        inner = __albedo_content_with_value(type, inner, value);
+        inner = __albedo_with_children(inner, function(html) {
+          return __albedo_content_with_value(type, html, value);
+        });
       }
     }
     if (formAction !== null) {
@@ -3826,7 +3960,9 @@ if (typeof globalThis.h !== 'function') {
       const host = globalThis.__ALBEDO_HOST;
       const spans = host && host.formErrorSpans ? host.formErrorSpans[formAction] : null;
       if (typeof spans === 'string') {
-        inner = __albedo_place_error_spans(inner, spans);
+        inner = __albedo_with_children(inner, function(html) {
+          return __albedo_place_error_spans(html, spans);
+        });
       }
     } else if (__albedo_plain_form_needs_hidden_inputs(type, safeProps)) {
       // A plain same-origin POST form — the sign-in forms are the first
@@ -3919,7 +4055,7 @@ if (typeof globalThis.h !== 'function') {
 
   // Shell-stamped anchor ids, the QuickJS half of `eval::core`'s
   // `next_element_stable_id`. Same function of the same inputs:
-  // `fnv1a_32("{module_spec}#{counter}")`, one shared counter per render,
+  // `fnv1a_32("{module_spec}#{counter}")`, one counter per file and render,
   // advanced in pre-order.
   //
   // Pre-order falls out of JS argument evaluation: JSX lowers to nested
@@ -3928,9 +4064,16 @@ if (typeof globalThis.h !== 'function') {
   // why the stamp is injected as a JSX attribute rather than added inside `h`,
   // which by then has already stringified its children and would number the
   // parent last.
-  let __albedo_element_counter = 0;
+  //
+  // Each file counts its own elements. The build renders a nested server
+  // component by itself and addresses its live values and clicks to the ids it
+  // got there, while a request draws it inside its page: a counter shared by the
+  // page gave it other ids, so its clicks did nothing and its values landed on
+  // whichever element had the number. `drawing` tells one render's counts from
+  // the last one's without visiting every file.
+  let __albedo_drawing = 0;
   globalThis.__albedo_reset_element_counter = function() {
-    __albedo_element_counter = 0;
+    __albedo_drawing++;
   };
   // 📏 FNV-1a runs left to right, so the state after `"{spec}#"` is the same
   // for every element of a module: it is kept, and only the counter's digits
@@ -3951,13 +4094,16 @@ if (typeof globalThis.h !== 'function') {
     return state;
   };
   globalThis.__albedo_stable_id = function(moduleSpec) {
-    const counter = __albedo_element_counter++;
     let entry = __albedo_spec_states[moduleSpec];
     if (entry === undefined) {
       const base = __albedo_fnv1a_32_from(0x811c9dc5 >>> 0, String(moduleSpec) + '#');
-      entry = { base: base, prefixes: [base] };
+      entry = { base: base, prefixes: [base], drawing: __albedo_drawing, next: 0 };
       __albedo_spec_states[moduleSpec] = entry;
+    } else if (entry.drawing !== __albedo_drawing) {
+      entry.drawing = __albedo_drawing;
+      entry.next = 0;
     }
+    const counter = entry.next++;
     const q = (counter / 10) | 0;
     const state = q === 0 ? entry.base : __albedo_id_prefix(entry, q);
     return String(Math.imul((state ^ (48 + counter - q * 10)) >>> 0, 16777619) >>> 0);
@@ -8608,6 +8754,244 @@ mod tests {
             message.contains("data fetch failed"),
             "render error must carry the thrown message, got: {message}"
         );
+    }
+
+    /// Render `entry` from `modules` on a fresh engine, twice: a render must
+    /// leave nothing behind for the next one.
+    fn render_async(modules: &[(&str, &str)], entry: &str, host: &str) -> Result<String, String> {
+        use super::QuickJsEngine;
+        use crate::runtime::engine::{BootstrapPayload, RuntimeEngine};
+
+        let mut engine = QuickJsEngine::new();
+        engine
+            .init(&BootstrapPayload::default())
+            .expect("engine init");
+        for (specifier, source) in modules {
+            engine
+                .load_module(specifier, source)
+                .unwrap_or_else(|err| panic!("{specifier} loads: {err}"));
+        }
+        let mut render = || {
+            engine
+                .render_component_with_host(entry, "{}", host)
+                .map(|out| out.html)
+                .map_err(|err| err.to_string())
+        };
+        let first = render();
+        assert_eq!(first, render(), "a second render says the same");
+        first
+    }
+
+    const FORM_SEED: &str = r#"{"shared":{"count":7},"formErrorSpans":{"keep":"<span data-albedo-id=\"1\" data-albedo-error=\"text\"></span><span data-albedo-id=\"2\" data-albedo-ok></span>"}}"#;
+
+    /// rc.4 dropped the host seed when the component first awaited, so a form
+    /// drawn after a `fetch` had nowhere to show `{ error }` or `{ ok }`, and a
+    /// shared value read there was null.
+    #[test]
+    fn what_a_component_draws_after_an_await_has_the_host_seed() {
+        let html = render_async(
+            &[(
+                "routes/notes.tsx",
+                r#"
+                export default async function Notes() {
+                    await Promise.resolve();
+                    const count = useSharedSlot("count");
+                    return <form action="action:keep"><i>{count}</i><input name="text" /><button>Keep</button></form>;
+                }
+                "#,
+            )],
+            "routes/notes.tsx",
+            FORM_SEED,
+        )
+        .expect("renders");
+        assert!(
+            html.contains(
+                r#"<input name="text" /><span data-albedo-id="1" data-albedo-error="text"></span>"#
+            ),
+            "{html}"
+        );
+        assert!(html.contains("data-albedo-ok"), "{html}");
+        assert!(html.contains("<i>7</i>"), "{html}");
+    }
+
+    /// The seed is one request's. The next render on the engine must not see it,
+    /// whether the one before finished, threw or never settled.
+    #[test]
+    fn a_host_seed_does_not_outlive_an_async_render() {
+        use super::QuickJsEngine;
+        use crate::runtime::engine::{BootstrapPayload, RuntimeEngine};
+
+        for ending in [
+            "return <p>done</p>;",
+            "throw new Error('no');",
+            "await new Promise(() => {}); return <p>never</p>;",
+        ] {
+            let mut engine = QuickJsEngine::new();
+            engine
+                .init(&BootstrapPayload::default())
+                .expect("engine init");
+            engine
+                .load_module(
+                    "routes/a.tsx",
+                    &format!(
+                        "export default async function A() {{ await Promise.resolve(); {ending} }}"
+                    ),
+                )
+                .expect("module loads");
+            let _ = engine.render_component_with_host("routes/a.tsx", "{}", FORM_SEED);
+            let left = engine.context.as_ref().expect("a context").with(|ctx| {
+                ctx.eval::<bool, _>("globalThis.__ALBEDO_HOST === null")
+                    .expect("evaluates")
+            });
+            assert!(left, "`{ending}` left its host seed in the realm");
+        }
+    }
+
+    const ASYNC_LIST: (&str, &str) = (
+        "components/List.tsx",
+        r#"
+        export default async function List(props) {
+            const rows = await Promise.resolve(["a & b", "<c>"]);
+            return <ul class={props.name}>{rows.map((row) => <li>{row}</li>)}</ul>;
+        }
+        "#,
+    );
+
+    /// rc.4 printed `[object Promise]` for every one of these.
+    #[test]
+    fn an_async_component_renders_wherever_it_is_used() {
+        const LIST: &str = "<ul class=\"x\"><li>a &amp; b</li><li>&lt;c&gt;</li></ul>";
+        for (what, page, expected) in [
+            (
+                "in a sync page, in order",
+                "export default function P() { return <main><b>1</b><List name=\"x\" /><b>2</b></main>; }",
+                format!("<main><b>1</b>{LIST}<b>2</b></main>"),
+            ),
+            (
+                "in an async page, before and after it awaits",
+                "export default async function P() { const a = <p><List name=\"x\" /></p>; await 0; return <main>{a}<List name=\"x\" /></main>; }",
+                format!("<main><p>{LIST}</p>{LIST}</main>"),
+            ),
+            (
+                "from a map",
+                "export default function P() { return <main>{[1, 2].map((n) => <List key={n} name=\"x\" />)}</main>; }",
+                format!("<main>{LIST}{LIST}</main>"),
+            ),
+            (
+                "in a fragment, as the whole page",
+                "export default function P() { return <><List name=\"x\" /><i>z</i></>; }",
+                format!("{LIST}<i>z</i>"),
+            ),
+            (
+                "as the page's own return",
+                "export default function P() { return <List name=\"x\" />; }",
+                LIST.to_string(),
+            ),
+            (
+                "inside another async component, as its children",
+                "async function Box(props) { await 0; return <div>{props.children}</div>; } export default function P() { return <main><Box><List name=\"x\" /></Box></main>; }",
+                format!("<main><div>{LIST}</div></main>"),
+            ),
+            (
+                "returning text, nothing, and a list",
+                "async function T() { return \"<t>\"; } async function N() { return null; } async function L() { return [<i>1</i>, \"&\"]; } export default function P() { return <main><T /><N /><L /></main>; }",
+                "<main>&lt;t&gt;<i>1</i>&amp;</main>".to_string(),
+            ),
+        ] {
+            let page = format!("import List from \"../components/List\";\n{page}");
+            let html = render_async(&[ASYNC_LIST, ("routes/p.tsx", &page)], "routes/p.tsx", "")
+                .unwrap_or_else(|err| panic!("{what}: {err}"));
+            assert_eq!(html, expected, "{what}");
+        }
+    }
+
+    /// What is worked out from a tag's children has to wait for them too.
+    #[test]
+    fn a_form_and_a_select_see_the_fields_an_async_component_draws() {
+        let html = render_async(
+            &[(
+                "routes/f.tsx",
+                r#"
+                async function Field() { await 0; return <input name="text" />; }
+                async function Options() { await 0; return <><option value="a">A</option><option value="b">B</option></>; }
+                export default function F() {
+                    return <form action="action:keep"><Field /><select name="s" value="b"><Options /></select></form>;
+                }
+                "#,
+            )],
+            "routes/f.tsx",
+            FORM_SEED,
+        )
+        .expect("renders");
+        assert!(
+            html.contains(r#"<input name="text" /><span data-albedo-id="1" data-albedo-error="text"></span><select"#),
+            "{html}"
+        );
+        assert!(html.contains(r#"<option value="b" selected>B"#), "{html}");
+        assert_eq!(html.matches("data-albedo-error").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn an_async_component_that_throws_fails_the_page_with_its_message() {
+        let err = render_async(
+            &[(
+                "routes/t.tsx",
+                r#"
+                async function Bad() { await 0; throw new Error("the list is down"); }
+                export default function T() { return <main><Bad /></main>; }
+                "#,
+            )],
+            "routes/t.tsx",
+            "",
+        )
+        .expect_err("the page fails");
+        assert!(err.contains("the list is down"), "{err}");
+    }
+
+    /// The place an async component leaves behind cannot be written by anything
+    /// that is escaped, so a visitor's text never stands in for one.
+    #[test]
+    fn text_that_looks_like_an_async_place_stays_text() {
+        let html = render_async(
+            &[(
+                "routes/m.tsx",
+                r#"
+                async function Secret() { return <i>"quoted"</i>; }
+                export default function M() {
+                    const text = "<\u0000albedo-async:0>";
+                    return <main title={text}>{text}<Secret /></main>;
+                }
+                "#,
+            )],
+            "routes/m.tsx",
+            "",
+        )
+        .expect("renders");
+        assert_eq!(html.matches("quoted").count(), 1, "{html}");
+    }
+
+    /// A Provider is over by the time an async component resumes. A value read
+    /// before the first await is right; one read after is refused by name, not
+    /// answered with the default.
+    #[test]
+    fn context_after_an_await_is_refused_not_guessed() {
+        let page = |body: &str| {
+            format!(
+                "const Theme = createContext(\"light\");
+                 function Show() {{ return <i>{{useContext(Theme)}}</i>; }}
+                 async function Card() {{ {body} }}
+                 export default function P() {{ return <main><Theme.Provider value=\"dark\"><Card /></Theme.Provider><Show /></main>; }}"
+            )
+        };
+        let before = page("const theme = useContext(Theme); await 0; return <b>{theme}</b>;");
+        assert_eq!(
+            render_async(&[("routes/p.tsx", &before)], "routes/p.tsx", "").expect("renders"),
+            "<main><b>dark</b><i>light</i></main>"
+        );
+        let after = page("await 0; return <Show />;");
+        let err = render_async(&[("routes/p.tsx", &after)], "routes/p.tsx", "")
+            .expect_err("a lost context is an error");
+        assert!(err.contains("before its first await"), "{err}");
     }
 
     // A host seed keyed by positional hook index overrides the initial, so the

@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "albedo-node"
-version = "1.1.0-rc.4"
+version = "1.1.0-rc.5"
 dependencies = [
  "dom-render-compiler",
  "napi",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "albedo-server"
-version = "1.1.0-rc.4"
+version = "1.1.0-rc.5"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "dom-render-compiler"
-version = "1.1.0-rc.4"
+version = "1.1.0-rc.5"
 dependencies = [
  "ahash",
  "anyhow",

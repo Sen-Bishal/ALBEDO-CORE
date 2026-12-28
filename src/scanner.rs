@@ -151,6 +151,7 @@ impl ProjectScanner {
             component.is_interactive = parsed.is_interactive;
             component.is_client_interactive = parsed.is_client_interactive;
             component.state_escapes = parsed.state_escapes;
+            component.is_async = parsed.is_async;
             component.reads_principal = parsed.reads_principal;
             component.reads_route_params = parsed.reads_route_params;
             component.reads_query = parsed.reads_query

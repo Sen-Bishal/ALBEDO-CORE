@@ -40,6 +40,10 @@ pub struct Component {
     /// unanalyzed component keeps the tier it has today.
     #[serde(default)]
     pub state_escapes: bool,
+    /// The component function itself is `async`, as opposed to calling something
+    /// that is. It runs on the server or nowhere: no browser can render one.
+    #[serde(default)]
+    pub is_async: bool,
     /// AUTH § 3 · **this render needs the request's principal.** True when the
     /// component names `user` in value position — read off the AST by
     /// `parser::scan_reads_principal`, not declared.
@@ -130,6 +134,7 @@ impl Component {
             is_interactive: false,
             is_client_interactive: false,
             state_escapes: false,
+            is_async: false,
             reads_principal: false,
             reads_route_params: false,
             reads_query: false,

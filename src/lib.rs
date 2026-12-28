@@ -704,9 +704,15 @@ fn tier_reason_to_message(reason: TieringReason, tier: Tier) -> String {
                 "async server data, awaited on the server - no component JS".to_string()
             }
         }
-        // `effects.io` and `effects.side_effects` both return Tier C
-        // unconditionally, so these need no tier branch.
-        TieringReason::IoBoundary => "IO boundary - ships a client island".to_string(),
+        TieringReason::IoBoundary => {
+            if tier == Tier::C {
+                "IO boundary - ships a client island".to_string()
+            } else {
+                "fetches on the server - no component JS".to_string()
+            }
+        }
+        // `effects.side_effects` returns Tier C unconditionally, so this needs
+        // no tier branch.
         TieringReason::SideEffectBoundary => {
             "side effect on mount - ships a client island".to_string()
         }
@@ -793,6 +799,15 @@ mod tests {
         compiler.add_dependency(app_id, footer_id).unwrap();
 
         compiler
+    }
+
+    /// A component that fetches is a server component; only one a browser has to
+    /// run ships code, and the report must not say otherwise.
+    #[test]
+    fn a_fetching_server_component_is_not_reported_as_an_island() {
+        let on = |tier| tier_reason_to_message(TieringReason::IoBoundary, tier);
+        assert_eq!(on(Tier::B), "fetches on the server - no component JS");
+        assert_eq!(on(Tier::C), "IO boundary - ships a client island");
     }
 
     #[test]

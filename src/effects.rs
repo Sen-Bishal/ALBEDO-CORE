@@ -337,16 +337,27 @@ pub fn decide_component_tier(
     // An async component with nothing for a browser to run is a server
     // component, whatever it awaits and however large it is. A browser could not
     // run it, and what it fetches may need a secret or this visitor's token.
+    //
+    // Reading a hook does not change that when the component function itself is
+    // async: a shared value it shows is the server's and arrives over the wire.
+    // As an island its own source, and the actions beside it, went out in a
+    // script no browser can run. One that only *calls* something async, in a
+    // callback, is an ordinary client component.
     let effects = component.effect_profile;
-    if effects.asynchronous
-        && !effects.hooks
-        && !effects.side_effects
-        && !component.is_interactive
-        && !component.is_layout()
-    {
+    let nothing_for_a_browser = if component.is_async {
+        component.state_escapes || !component.is_interactive
+    } else {
+        effects.asynchronous && !effects.hooks && !component.is_interactive
+    };
+    if nothing_for_a_browser && !effects.side_effects && !component.is_layout() {
+        let live = effects.hooks || component.is_interactive;
         return TieringDecision {
             tier: Tier::B,
-            hydration_mode: HydrationMode::None,
+            hydration_mode: if live {
+                inputs.tier_b_mode
+            } else {
+                HydrationMode::None
+            },
             reason: if effects.io {
                 TieringReason::IoBoundary
             } else {
@@ -500,6 +511,43 @@ mod tests {
             .expect("parses");
         assert_eq!(island[0].server_names_in_browser, ["process"]);
         assert!(crate::preflight::refuse_server_names_in_browser(&island).is_err());
+    }
+
+    /// An async component that also reads a hook was made an island, so its
+    /// source, and its file's actions, were served as a script to every visitor.
+    #[test]
+    fn an_async_component_that_reads_a_hook_stays_on_the_server() {
+        use crate::parser::ComponentParser;
+        for source in [
+            "export default async function P() { const r = await fetch('https://a.example/x'); const n = useSharedSlot('n'); return <p>{n}{r.status}{process.env.KEY}</p>; }",
+            "export default async function P() { const theme = useContext(Theme); const rows = await load(); return <p>{theme}{rows}{process.env.KEY}</p>; }",
+            // Not async itself: a client component whose callback calls out.
+            "export default function P() { const [n, set] = useState(0); const load = async () => { set((await fetch('/api/n')).status); }; return <Button press={load}>{n}</Button>; }",
+        ] {
+            let parsed = ComponentParser::new()
+                .parse_source(source, "routes/index.tsx")
+                .expect("parses");
+            let mut component = crate::types::Component::new(
+                crate::types::ComponentId::new(1),
+                parsed[0].name.clone(),
+            );
+            component.effect_profile = parsed[0].effect_profile;
+            component.is_interactive = parsed[0].is_interactive;
+            component.is_client_interactive = parsed[0].is_client_interactive;
+            component.state_escapes = parsed[0].state_escapes;
+            component.is_async = parsed[0].is_async;
+            component.weight = 60_000.0;
+            let decision = decide_component_tier(&component, inputs());
+            if source.starts_with("export default function") {
+                assert_eq!(decision.tier, Tier::C, "{source}: {decision:?}");
+                continue;
+            }
+            assert_eq!(decision.tier, Tier::B, "{source}: {decision:?}");
+            assert!(
+                crate::preflight::refuse_server_names_in_browser(&parsed).is_ok(),
+                "{source}"
+            );
+        }
     }
 
     fn tier_of(source: &str, file: &str) -> TieringDecision {

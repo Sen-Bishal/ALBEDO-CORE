@@ -30,26 +30,17 @@ One command picks the build for your machine, checks it against the release's
 Linux:
 
 ```sh
-curl -fsSL https://github.com/Sen-Bishal/albedo-core/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.5/install.sh | ALBEDO_VERSION=v1.1.0-rc.5 sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://github.com/Sen-Bishal/albedo-core/releases/latest/download/install.ps1 | iex
+$env:ALBEDO_VERSION = "v1.1.0-rc.5"; irm https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.5/install.ps1 | iex
 ```
 
-A pre-release has to be asked for by its tag. Shell:
-
-```sh
-curl -fsSL https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.4/install.sh | ALBEDO_VERSION=v1.1.0-rc.4 sh
-```
-
-PowerShell:
-
-```powershell
-$env:ALBEDO_VERSION = "v1.1.0-rc.4"; irm https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.4/install.ps1 | iex
-```
+These commands name the version because every release so far is a pre-release,
+and GitHub's "latest" link only points at full releases.
 
 Or download a file from the
 [releases page](https://github.com/Sen-Bishal/albedo-core/releases):
@@ -271,6 +262,18 @@ into the config file.
 - **Pages that call out run again from the top** each time an answer arrives, with
   earlier answers replayed, so calls that do not need each other belong in one
   `Promise.all`.
+- **Use an interactive component once per page.** If a page uses the same component
+  twice and it holds state (`useState`) or answers clicks, only one copy responds,
+  and on a page built ahead of time every copy shows the last one's props. To repeat
+  one, `map` over a list held in `useState` inside a single component: those copies
+  each work. Components that only display are not affected.
+- **A component whose click runs on the server** (one that calls `broadcast`)
+  **needs its own file.**
+  Declared in the page's file, it does nothing. A component with `useState` works
+  in either place.
+- **`useContext` goes before the first `await`** in an async component. After it the
+  render stops with an error that says so; read the value first, or pass it down as
+  a prop.
 - No published benchmark against other tools.
 
 ---

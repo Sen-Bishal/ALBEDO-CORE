@@ -36,15 +36,17 @@ use crate::runtime::eval::component::{
 use crate::runtime::form_controls::{content_with_value, take_value, value_is_content};
 
 thread_local! {
-    /// Per-render element counter. Reset by `render_entry` at the top of
-    /// every render call so element ids are deterministic per render and
-    /// independent across concurrent renders on different threads.
+    /// How many elements each file has drawn in this render. Reset by
+    /// `render_entry` at the top of every render call so element ids are
+    /// deterministic per render and independent across concurrent renders on
+    /// different threads. Per file, so a component gets the same ids rendered by
+    /// itself, as the build does, and inside its page, as a request does.
     ///
     /// Combined with `module_spec` it produces the FNV-1a-32 input that
     /// becomes `data-albedo-id` on every shell element bakabox should be
     /// able to address. Phase K's compiler can replace this with a
     /// content-hash strategy when HMR stability matters.
-    static RENDER_ELEMENT_COUNTER: Cell<u32> = const { Cell::new(0) };
+    static RENDER_ELEMENT_COUNTERS: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
 
     /// Recursion depth of `resolve_imported_value`.
     ///
@@ -82,16 +84,16 @@ pub const ALBEDO_ID_ATTR: &str = "data-albedo-id";
 pub const LAYOUT_CHILDREN_SENTINEL: &str = "<!--__ALBEDO_LAYOUT_CHILDREN__-->";
 
 fn next_element_stable_id(module_spec: &str) -> u32 {
-    RENDER_ELEMENT_COUNTER.with(|cell| {
-        let counter = cell.get();
-        cell.set(counter.wrapping_add(1));
-        let key = format!("{module_spec}#{counter}");
+    RENDER_ELEMENT_COUNTERS.with_borrow_mut(|counters| {
+        let next = counters.entry(module_spec.to_string()).or_default();
+        let key = format!("{module_spec}#{next}");
+        *next = next.wrapping_add(1);
         fnv1a_32(key.as_bytes())
     })
 }
 
 fn reset_element_counter() {
-    RENDER_ELEMENT_COUNTER.with(|cell| cell.set(0));
+    RENDER_ELEMENT_COUNTERS.with_borrow_mut(HashMap::clear);
 }
 
 thread_local! {

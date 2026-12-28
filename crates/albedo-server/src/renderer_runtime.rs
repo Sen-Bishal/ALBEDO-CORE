@@ -1465,7 +1465,7 @@ impl RendererRuntime {
         // APERTURE · the declared-source bindings come from the same lookup, for
         // the same reason: boot knows the spec, and only the request knows the
         // params that turn it into a topic.
-        let (shared_topics, shared_sources) = match compiled {
+        let (mut shared_topics, mut shared_sources) = match compiled {
             Some(project) => match project.module_spec_for(&component.module_path, &component.name)
             {
                 Some(spec) => (
@@ -1476,15 +1476,6 @@ impl RendererRuntime {
             },
             None => (Vec::new(), Vec::new()),
         };
-        if !shared_topics.is_empty() {
-            tracing::debug!(
-                target: "albedo.renderer",
-                key = %key,
-                topics = ?shared_topics,
-                "tier-b component reads shared slots; seeding them per request"
-            );
-        }
-
         let order = match self
             .renderer
             .module_registry()
@@ -1551,6 +1542,48 @@ impl RendererRuntime {
                     }
                 }
             }
+
+            // What it draws reads topics too, and is drawn in the same render:
+            // one left out of the seed is blank until the page goes live. An
+            // island is not drawn here, so its own render seeds it.
+            let drawn = modules
+                .iter()
+                .map(|(specifier, _)| specifier)
+                .filter(|one| **one == entry || !island_modules.contains_key(one.as_str()));
+            for specifier in drawn {
+                let in_module = index
+                    .all
+                    .iter()
+                    .filter(|candidate| &candidate.module_path == specifier);
+                for compiled in in_module.filter_map(|one| {
+                    let spec = project.module_spec_for(&one.module_path, &one.name)?;
+                    project.component_in_entry(spec, &one.name)
+                }) {
+                    for topic in compiled.static_topics() {
+                        if !shared_topics.iter().any(|held| held == topic) {
+                            shared_topics.push(topic.to_string());
+                        }
+                    }
+                    for source in compiled.source_specs() {
+                        // Looked up by its local name, which the component's own
+                        // binding keeps.
+                        if !shared_sources
+                            .iter()
+                            .any(|held| held.binding == source.binding)
+                        {
+                            shared_sources.push(source);
+                        }
+                    }
+                }
+            }
+        }
+        if !shared_topics.is_empty() {
+            tracing::debug!(
+                target: "albedo.renderer",
+                key = %key,
+                topics = ?shared_topics,
+                "tier-b component reads shared slots; seeding them per request"
+            );
         }
 
         plan.insert(

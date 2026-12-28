@@ -885,6 +885,21 @@ const fn painted_inline(node: &TierBNode, has_loading: bool) -> bool {
     !has_loading || node.data_deps.is_empty()
 }
 
+/// Whether another server component on the route draws this one as part of its
+/// own markup. It then has no placeholder on the page, and rendering it by
+/// itself would send every call it makes a second time for markup nobody sees.
+fn drawn_by_its_parent(node: &TierBNode, route: &RouteManifest) -> bool {
+    node.position
+        .parent_placeholder
+        .as_ref()
+        .is_some_and(|parent| {
+            route
+                .tier_b
+                .iter()
+                .any(|other| &other.placeholder_id == parent)
+        })
+}
+
 fn build_stream(
     route: RouteManifest,
     ctx: TierBRequestContext,
@@ -960,9 +975,12 @@ fn build_stream(
         // script argument. Each node keeps its own `timeout_ms`, which is what
         // bounds how long this can hold the response.
         let (inline_nodes, streamed_nodes): (Vec<TierBNode>, Vec<TierBNode>) =
-            route.tier_b.iter().cloned().partition(|node| {
-                painted_inline(node, route.loading_component.is_some())
-            });
+            route
+                .tier_b
+                .iter()
+                .filter(|node| !drawn_by_its_parent(node, &route))
+                .cloned()
+                .partition(|node| painted_inline(node, route.loading_component.is_some()));
 
         // Placeholder id → the install an island rendered for this request
         // owes, in place of its boot-time one. Collected from every pass.

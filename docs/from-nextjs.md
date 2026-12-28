@@ -150,6 +150,10 @@ the value in the page and pass it to the component as a prop.
   Packages built on `fetch` work. A database driver that opens a socket does not;
   use the service's HTTP client.
 - **WebSockets in server code.** Open them in the browser, inside `useEffect`.
+- **The same interactive component twice on one page.** Not yet: only one copy
+  responds, and the copies can show each other's props. `map` over a list held in
+  `useState` inside one component instead; those copies each work. Components that
+  only display can be used as often as you like.
 
 ## An order that works
 
