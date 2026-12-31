@@ -1,5 +1,6 @@
 // CiCD reviewer rules
 
+use super::holes::{hand_markup, place_markup};
 use super::metadata::{
     auth_from_const_expr, hoist_head_tags_from_body, html_open_tag, metadata_from_const_expr,
     render_head_metadata, DYNAMIC_HEAD_MARKER,
@@ -9,6 +10,7 @@ use super::schema::{
     RouteActionEntry, RouteAuth, RouteManifest, RouteMetadata, SourceTopicSpec,
     StaticRenderFailure, Tier, TierBNode, TierCNode, WTStreamSlot,
 };
+use super::uses::{settle, Elements, Use};
 use crate::effects::EffectProfile;
 use crate::graph::ComponentGraph;
 use crate::ir::opcode::OpcodeFrame;
@@ -33,6 +35,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use swc_ecma_visit::VisitWith;
 
 struct StaticRenderProject {
     root: PathBuf,
@@ -297,14 +300,18 @@ impl<'a> ManifestBuilder<'a> {
         // exists. Empty otherwise.
         let layout_chain = self.layout_chain_for_route(route);
 
-        // Layout-island reachability — a Tier-C island mounted in a layout isn't
-        // reached by the route-entry `traverse` above, so collect those islands
-        // here and fold them into the route's `tier_c`. They carry a sentinel
-        // parent so `collect_shell_placeholders` skips them; their anchor is the
-        // inline placeholder the layout render emits (via `layout_island_map`).
-        let (layout_islands, layout_island_map) =
-            self.collect_layout_islands(&layout_chain, &mut order_counter, assets);
-        tier_c.extend(layout_islands);
+        // A layout is drawn on its own, so what it holds for the request or the
+        // browser isn't reached by the route-entry `traverse` above. Collect it
+        // here. The nodes carry a sentinel parent so `collect_shell_placeholders`
+        // skips them; their anchor is the inline placeholder the layout render
+        // emits (via `layout_island_map`).
+        let layout_island_map = self.collect_layout_islands(
+            &layout_chain,
+            &mut tier_b,
+            &mut tier_c,
+            &mut order_counter,
+            assets,
+        );
         // Phase P · Stream E.2 — pick the per-route error / loading
         // boundary. `discover_routes` already chose the nearest one
         // (longest matching URL prefix); we translate path → component
@@ -337,7 +344,7 @@ impl<'a> ManifestBuilder<'a> {
         // dispatcher before any render runs.
         let auth = self.extract_route_auth(root_component);
 
-        let shell = self.build_shell(
+        let mut shell = self.build_shell(
             route,
             root_component,
             assets,
@@ -365,6 +372,36 @@ impl<'a> ManifestBuilder<'a> {
                 layout_props.get(&self.node_island_key(&node.component_id, node.component_key))
             {
                 node.initial_props = props.clone();
+            }
+        }
+
+        // Every hole is on the page now, so each use of a component gets a
+        // place, a node and the props it was written with.
+        let mut roots = vec![root_component];
+        roots.extend(layout_chain.iter().map(|layout| layout.id));
+        self.settle_uses(
+            &mut shell.body_open,
+            &mut tier_a_root,
+            &mut tier_b,
+            &mut tier_c,
+            &roots,
+        );
+        // Phase P · post-P wire-through — inline every Tier-B node's
+        // pre-rendered opcode frame as a `<script type="application/x-albedo-frame">`
+        // so bakabox's bootstrap can apply BindEvent / SetTextRef /
+        // initial-SlotSet instructions on the first paint. Without
+        // this the production server only ships opcodes when the WT
+        // patches lane is active; static / HTTP-only deploys (and
+        // any pre-WT load) had no way to make clicks fire. Two uses of one
+        // component often have the same frame, which binds both.
+        let mut frames: HashSet<&[u8]> = HashSet::new();
+        for node in &tier_b {
+            let frame = node.initial_opcode_frame.as_slice();
+            if !frame.is_empty() && frames.insert(frame) {
+                shell.body_open.push_str(&format!(
+                    "<script type=\"application/x-albedo-frame\" data-base64=\"{}\"></script>",
+                    base64_encode(frame)
+                ));
             }
         }
 
@@ -692,16 +729,17 @@ impl<'a> ManifestBuilder<'a> {
         let needle = rel.to_string_lossy().replace('\\', "/");
         let absolute_suffix = format!("/routes/{needle}");
         let relative_suffix = format!("routes/{needle}");
-        for (id, component) in &self.components {
-            let normalised = component.file_path.replace('\\', "/");
-            if normalised.ends_with(absolute_suffix.as_str())
-                || normalised == relative_suffix
-                || normalised.ends_with(&format!("/{relative_suffix}"))
-            {
-                return Some(*id);
-            }
-        }
-        None
+        self.components
+            .iter()
+            .filter(|(_, component)| {
+                let normalised = component.file_path.replace('\\', "/");
+                normalised.ends_with(absolute_suffix.as_str())
+                    || normalised == relative_suffix
+                    || normalised.ends_with(&format!("/{relative_suffix}"))
+            })
+            // A file is its default export, whatever it declares beside it.
+            .min_by_key(|(id, component)| (!component.is_default_export, id.as_u64()))
+            .map(|(id, _)| *id)
     }
 
     pub fn build_assets_manifest(&self) -> AssetManifest {
@@ -909,23 +947,6 @@ impl<'a> ManifestBuilder<'a> {
         let mut body_open = String::from("<body>");
         body_open.push_str(&wrapped);
 
-        // Phase P · post-P wire-through — inline every Tier-B node's
-        // pre-rendered opcode frame as a `<script type="application/x-albedo-frame">`
-        // so bakabox's bootstrap can apply BindEvent / SetTextRef /
-        // initial-SlotSet instructions on the first paint. Without
-        // this the production server only ships opcodes when the WT
-        // patches lane is active; static / HTTP-only deploys (and
-        // any pre-WT load) had no way to make clicks fire.
-        for node in tier_b {
-            if node.initial_opcode_frame.is_empty() {
-                continue;
-            }
-            body_open.push_str(&format!(
-                "<script type=\"application/x-albedo-frame\" data-base64=\"{}\"></script>",
-                base64_encode(&node.initial_opcode_frame)
-            ));
-        }
-
         HtmlShell {
             doctype_and_head,
             body_open,
@@ -1050,7 +1071,7 @@ impl<'a> ManifestBuilder<'a> {
         }
         stack.extend(boundaries.iter().copied());
 
-        let in_islands = self.inside_react_from(stack.iter().copied()).0;
+        let in_islands = self.inside_islands_from(stack.iter().copied()).0;
         let mut visited: HashSet<ComponentId> = HashSet::new();
         let mut topics: BTreeSet<String> = BTreeSet::new();
         let mut sources: BTreeSet<SourceTopicSpec> = BTreeSet::new();
@@ -1110,8 +1131,8 @@ impl<'a> ManifestBuilder<'a> {
                     .or_insert(read);
             }
 
-            // A React component may read through its own hooks. Only there: the
-            // server's renderers seed what a component itself reads.
+            // An island may read through its own hooks. Only there: the server's
+            // renderers seed what a component itself reads.
             if !in_islands.contains(&id) {
                 continue;
             }
@@ -1156,44 +1177,84 @@ impl<'a> ManifestBuilder<'a> {
         }
     }
 
-    /// The components of a route drawn inside its React islands, and those drawn
+    /// The components of a route drawn inside its islands, and those drawn
     /// outside them. One may be both.
-    fn inside_react(
+    fn inside_islands(
         &self,
         root: ComponentId,
         layout_chain: &[LayoutRef],
     ) -> (HashSet<ComponentId>, HashSet<ComponentId>) {
-        self.inside_react_from(std::iter::once(root).chain(layout_chain.iter().map(|l| l.id)))
+        self.inside_islands_from(std::iter::once(root).chain(layout_chain.iter().map(|l| l.id)))
     }
 
-    /// [`Self::inside_react`] from any set of walk roots.
-    fn inside_react_from(
+    /// Does the browser run this component, on React or without it?
+    fn is_island(&self, id: ComponentId) -> bool {
+        self.components
+            .get(&id)
+            .is_some_and(|component| component.needs_react)
+            || self.metadata.get(&id).is_some_and(|metadata| {
+                metadata.tier == Tier::C && metadata.hydration_mode != HydrationMode::None
+            })
+    }
+
+    fn compiled_component<'c>(
+        &self,
+        compiled: &'c CompiledRenderProject,
+        id: ComponentId,
+    ) -> Option<&'c crate::runtime::compiled::CompiledComponent> {
+        let component = self.components.get(&id)?;
+        let entry = self.component_entry_for_project(component, compiled.root.as_path())?;
+        compiled.project.component_in_entry(&entry, &component.name)
+    }
+
+    /// Does `id`, or anything it draws, read a shared value?
+    fn reads_live(&self, id: ComponentId) -> bool {
+        let Some(compiled) = self.compiled_render_project.as_ref() else {
+            return false;
+        };
+        let mut stack = vec![id];
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            stack.extend(self.sorted_children(id));
+            let reads = self.compiled_component(compiled, id).is_some_and(|meta| {
+                std::iter::once(meta)
+                    .chain(compiled.project.hooks_called_by(meta))
+                    .any(|one| !one.shared_slots.is_empty())
+            });
+            if reads {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// [`Self::inside_islands`] from any set of walk roots.
+    fn inside_islands_from(
         &self,
         roots: impl IntoIterator<Item = ComponentId>,
     ) -> (HashSet<ComponentId>, HashSet<ComponentId>) {
         let mut inside: HashSet<ComponentId> = HashSet::new();
         let mut outside: HashSet<ComponentId> = HashSet::new();
         let mut stack: Vec<(ComponentId, bool)> = roots.into_iter().map(|id| (id, false)).collect();
-        while let Some((id, on_react)) = stack.pop() {
-            let on_react = on_react
-                || self
-                    .components
-                    .get(&id)
-                    .is_some_and(|component| component.needs_react);
-            let seen = if on_react { &mut inside } else { &mut outside };
+        while let Some((id, in_island)) = stack.pop() {
+            let in_island = in_island || self.is_island(id);
+            let seen = if in_island { &mut inside } else { &mut outside };
             if seen.insert(id) {
                 stack.extend(
                     self.sorted_children(id)
                         .into_iter()
-                        .map(|child| (child, on_react)),
+                        .map(|child| (child, in_island)),
                 );
             }
         }
         (inside, outside)
     }
 
-    /// What the route's React islands are given: the providers of the layouts
-    /// around them, and what they and everything they draw read live.
+    /// What the route's islands are given: the providers of the layouts around
+    /// them, and what they and everything they draw read live.
     fn collect_react_route(
         &self,
         root: ComponentId,
@@ -1203,12 +1264,18 @@ impl<'a> ManifestBuilder<'a> {
         let Some(compiled) = self.compiled_render_project.as_ref() else {
             return out;
         };
-        let (inside, outside) = self.inside_react(root, layout_chain);
+        let (inside, outside) = self.inside_islands(root, layout_chain);
         if inside.is_empty() {
             return out;
         }
 
-        for layout in layout_chain {
+        // Providers are React's: an island without it is given none.
+        let on_react = inside.iter().any(|id| {
+            self.components
+                .get(id)
+                .is_some_and(|component| component.needs_react)
+        });
+        for layout in layout_chain.iter().filter(|_| on_react) {
             let carries = self
                 .components
                 .get(&layout.id)
@@ -1224,11 +1291,7 @@ impl<'a> ManifestBuilder<'a> {
             }
         }
 
-        let meta = |id: &ComponentId| {
-            let component = self.components.get(id)?;
-            let entry = self.component_entry_for_project(component, compiled.root.as_path())?;
-            compiled.project.component_in_entry(&entry, &component.name)
-        };
+        let meta = |id: &ComponentId| self.compiled_component(compiled, *id);
         let mut topics: BTreeSet<String> = BTreeSet::new();
         let mut sources = BTreeSet::new();
         let mut read: BTreeSet<String> = BTreeSet::new();
@@ -1296,19 +1359,14 @@ impl<'a> ManifestBuilder<'a> {
             return leaf_html;
         }
 
-        // Install the layout-island placeholder map for the duration of every
-        // `render_layout_html` below, so a Tier-C island in the layout emits its
-        // real placeholder div inline (instead of nothing) at its authored spot.
+        // Install the layout's placeholder map for the duration of every
+        // `render_layout_html` below, so an island or a server-drawn component in
+        // the layout emits its placeholder div at its authored spot.
         let _island_anchor_guard =
             crate::runtime::eval::core::install_island_placeholders(layout_island_map);
-        // T-0082 · and defer only those islands. A layout is rendered once, at
-        // build time, so every other child is the layout's static markup —
-        // `collect_layout_islands` walks Tier-B children as exactly that. The
-        // route's skip set (every Tier-B and Tier-C name) used to cover layout
-        // renders too, so a Tier-B child of a layout — a form whose module
-        // imports `albedo` — had no anchor and rendered as nothing. It survived
-        // only when imported under another name, because the skip lookup used
-        // the tag; resolving the tag to its component closed that by accident.
+        // T-0082 · and defer only what has a place. Every other child is the
+        // layout's static markup, and one deferred without a place renders as
+        // nothing.
         let layout_skip: HashSet<String> = layout_island_map.keys().cloned().collect();
         let _layout_skip_guard = crate::runtime::eval::core::install_island_skip_set(&layout_skip);
 
@@ -1396,70 +1454,77 @@ impl<'a> ManifestBuilder<'a> {
         }
     }
 
-    /// Layout-island reachability — collect every Tier-C island reachable from a
-    /// layout in `layout_chain` and lower it to a `TierCNode`. These islands are
-    /// NOT walked by the route-entry `traverse` (a layout is rendered standalone
-    /// with the `<children />` sentinel, off the route's component subtree), so
-    /// without this pass an island mounted in `layout.tsx` ships no hydration
-    /// block on serve.
+    /// Collect what the layouts in `layout_chain` hold for the request or the
+    /// browser: every server-drawn component and island in them gets a node on
+    /// the route, and a place in the layout's HTML (the map returned, component
+    /// key → placeholder id, which [`Self::wrap_in_layouts`] draws with).
     ///
-    /// Returns the nodes plus the `name → placeholder_id` map the renderer
-    /// consults (via `install_island_placeholders`) to emit each island's
-    /// inline placeholder while the layout is rendered. Each node carries the
-    /// [`LAYOUT_ISLAND_PARENT`] sentinel so `collect_shell_placeholders` leaves
-    /// it out of the `<children />` slot — its anchor is the inline div instead.
+    /// A layout is rendered standalone with the `<children />` sentinel, off the
+    /// route's component subtree, so the route-entry `traverse` never reaches
+    /// these. A server-drawn one used to be drawn into the layout at build time
+    /// instead: one that read a topic or a cookie failed there and took the
+    /// whole layout with it, and an `async` one lost the value it waited for.
+    ///
+    /// The nodes carry the [`LAYOUT_ISLAND_PARENT`] sentinel so
+    /// `collect_shell_placeholders` leaves them out of the `<children />` slot.
     fn collect_layout_islands(
         &self,
         layout_chain: &[LayoutRef],
+        tier_b: &mut Vec<TierBNode>,
+        tier_c: &mut Vec<TierCNode>,
         order_counter: &mut u32,
         assets: &AssetManifest,
-    ) -> (Vec<TierCNode>, std::collections::HashMap<String, String>) {
-        let mut nodes = Vec::new();
-        let mut map = std::collections::HashMap::new();
-        let mut emitted: HashSet<ComponentId> = HashSet::new();
+    ) -> HashMap<String, String> {
+        let mut map = HashMap::new();
         let mut visited: HashSet<ComponentId> = HashSet::new();
+        // The layout's static markup is drawn whole by `render_layout_html`, so
+        // the walk has none to add.
+        let mut drawn_by_the_layout = Vec::new();
 
         for layout in layout_chain {
-            let layout_id = layout.id;
-
-            // Depth-first walk of the layout's render subtree. Recurse through
-            // Tier-A/Tier-B so an island nested inside the layout's static markup
-            // is still found; a Tier-C node is the island boundary — its own
-            // subtree belongs to the island and isn't walked here. `visited`
-            // guards against dependency cycles; `emitted` dedups an island shared
-            // across multiple layouts in the chain.
-            let mut stack = self.sorted_children(layout_id);
+            let mut stack = self.sorted_children(layout.id);
             while let Some(id) = stack.pop() {
                 if !visited.insert(id) {
                     continue;
                 }
                 match self.tier_of(id) {
-                    Some(Tier::C) => {
-                        if !emitted.insert(id) {
-                            continue;
-                        }
-                        let Some(node) = self.build_tier_c_node(
-                            id,
-                            Some(LAYOUT_ISLAND_PARENT.to_string()),
-                            order_counter,
-                            assets,
-                        ) else {
+                    // The boundary: what is below one belongs to it, and
+                    // `traverse` walks that the way it does on a page.
+                    Some(tier @ (Tier::B | Tier::C)) => {
+                        let Some(place) = self.place_of(id, tier) else {
                             continue;
                         };
-                        map.insert(self.island_key(id), node.placeholder_id.clone());
-                        nodes.push(node);
+                        map.insert(self.island_key(id), place);
+                        self.traverse(
+                            id,
+                            Some(LAYOUT_ISLAND_PARENT.to_string()),
+                            false,
+                            &mut drawn_by_the_layout,
+                            tier_b,
+                            tier_c,
+                            order_counter,
+                            assets,
+                        );
                     }
-                    Some(Tier::A | Tier::B) => {
-                        for child in self.sorted_children(id) {
-                            stack.push(child);
-                        }
-                    }
+                    Some(Tier::A) => stack.extend(self.sorted_children(id)),
                     None => {}
                 }
             }
         }
 
-        (nodes, map)
+        map
+    }
+
+    /// The placeholder id `traverse` gives a component's node. The serve path
+    /// matches the emitted div by it, so the two have to agree.
+    fn place_of(&self, id: ComponentId, tier: Tier) -> Option<String> {
+        let component = self.component_for_render(id)?;
+        let prefix = if tier == Tier::B { 'b' } else { 'c' };
+        Some(format!(
+            "__{prefix}_{}_{}",
+            slugify(component.name.as_str()),
+            component.id.as_u64()
+        ))
     }
 
     /// Every Tier-C island authored *inside* another component's markup on this
@@ -1498,18 +1563,10 @@ impl<'a> ManifestBuilder<'a> {
                 // `traverse` mints for the node, or the serve path replaces
                 // nothing and the hole stays empty forever.
                 Some(tier @ (Tier::B | Tier::C)) => {
-                    let Some(component) = self.component_for_render(id) else {
+                    let Some(place) = self.place_of(id, tier) else {
                         continue;
                     };
-                    let prefix = if tier == Tier::B { 'b' } else { 'c' };
-                    map.insert(
-                        self.island_key(id),
-                        format!(
-                            "__{prefix}_{}_{}",
-                            slugify(component.name.as_str()),
-                            component.id.as_u64()
-                        ),
-                    );
+                    map.insert(self.island_key(id), place);
                 }
                 Some(Tier::A) => {
                     for child in self.sorted_children(id) {
@@ -1613,13 +1670,13 @@ impl<'a> ManifestBuilder<'a> {
                 tier_b.push(node);
 
                 for child in self.sorted_children(id) {
-                    if self.tier_of(child) == Some(Tier::A) {
-                        continue;
-                    }
+                    // A static child is drawn inside this node's own markup, and
+                    // what it holds for the browser or the request is not: an
+                    // island under one had no node, so its place stayed empty.
                     self.traverse(
                         child,
                         Some(placeholder_id.clone()),
-                        false,
+                        self.tier_of(child) == Some(Tier::A),
                         tier_a_root,
                         tier_b,
                         tier_c,
@@ -1637,6 +1694,226 @@ impl<'a> ManifestBuilder<'a> {
                 ));
             }
         }
+    }
+
+    /// Give each use of a component on the page its own node (see
+    /// [`super::uses`]). A component only a server component draws keeps the one
+    /// it has: its uses are counted when the request draws them.
+    fn settle_uses(
+        &self,
+        body: &mut String,
+        tier_a_root: &mut [RenderedNode],
+        tier_b: &mut Vec<TierBNode>,
+        tier_c: &mut Vec<TierCNode>,
+        roots: &[ComponentId],
+    ) {
+        let mut uses: HashMap<String, Vec<(usize, Use)>> = HashMap::new();
+        for (order, one) in settle(body, tier_a_root).into_iter().enumerate() {
+            uses.entry(one.base.clone()).or_default().push((order, one));
+        }
+        // The walk reaches a component once per component that draws it.
+        let mut seen = HashSet::new();
+        tier_b.retain(|node| seen.insert(node.placeholder_id.clone()));
+        tier_c.retain(|node| seen.insert(node.placeholder_id.clone()));
+        let on_page = |position: &mut DomPosition| {
+            if position
+                .parent_placeholder
+                .as_ref()
+                .is_some_and(|parent| parent != LAYOUT_ISLAND_PARENT)
+            {
+                position.parent_placeholder = Some(ROUTE_ISLAND_PARENT.to_string());
+            }
+        };
+
+        let under_server: HashSet<ComponentId> = {
+            let mut under = HashSet::new();
+            let mut stack: Vec<ComponentId> = tier_b
+                .iter()
+                .filter_map(|node| self.component_of_place(&node.placeholder_id))
+                .collect();
+            while let Some(id) = stack.pop() {
+                for child in self.sorted_children(id) {
+                    if under.insert(child) && self.tier_of(child) != Some(Tier::C) {
+                        stack.push(child);
+                    }
+                }
+            }
+            under
+        };
+
+        let mut settled = Vec::with_capacity(tier_b.len());
+        for node in tier_b.drain(..) {
+            let Some(own) = uses.remove(&node.placeholder_id) else {
+                settled.push(node);
+                continue;
+            };
+            for (_, one) in own {
+                let mut node = node.clone();
+                node.placeholder_id = one.placeholder_id;
+                on_page(&mut node.position);
+                self.give_tier_b_props(&mut node, one.props, one.markup);
+                settled.push(node);
+            }
+        }
+        *tier_b = settled;
+
+        let mut settled = Vec::with_capacity(tier_c.len());
+        for node in tier_c.drain(..) {
+            let id = self.component_of_place(&node.placeholder_id);
+            let per_request = id.is_some_and(|id| under_server.contains(&id));
+            let Some(own) = uses.remove(&node.placeholder_id) else {
+                let repeated = per_request && id.is_some_and(|id| self.may_draw_twice(roots, id));
+                settled.push((usize::MAX, TierCNode { repeated, ..node }));
+                continue;
+            };
+            let repeated = per_request || own.len() > 1;
+            for (order, one) in own {
+                let mut node = node.clone();
+                node.placeholder_id = one.placeholder_id;
+                node.repeated = repeated;
+                on_page(&mut node.position);
+                if let Some(props) = one.props {
+                    node.initial_props = props;
+                }
+                settled.push((order, node));
+            }
+        }
+        // The page's islands in document order, which is how the browser tells
+        // the copies of one apart.
+        settled.sort_by_key(|(order, _)| *order);
+        tier_c.extend(settled.into_iter().map(|(_, node)| node));
+    }
+
+    /// Draw a server component with what this use of it was given.
+    fn give_tier_b_props(
+        &self,
+        node: &mut TierBNode,
+        props: Option<Value>,
+        markup: BTreeMap<String, String>,
+    ) {
+        let Some(Value::Object(given)) = props else {
+            return;
+        };
+        if given.is_empty() && markup.is_empty() {
+            return;
+        }
+        // What the page passes wins over what the request has by that name,
+        // unless it passed nothing.
+        node.dynamic_prop_keys
+            .retain(|key| given.get(key).is_none_or(Value::is_null));
+        if let Some(own) = node.static_props.as_object_mut() {
+            own.extend(given.clone());
+        }
+        let mut drawn_from = given;
+        hand_markup(&mut drawn_from, &markup);
+        let drawn = self
+            .component_of_place(&node.placeholder_id)
+            .and_then(|id| self.component_for_render(id))
+            .and_then(|component| self.render_tier_b_inline(component, &Value::Object(drawn_from)));
+        let (html, frame) = drawn.map_or_else(
+            || (None, Vec::new()),
+            |(html, frame)| (Some(place_markup(html, &markup)), frame),
+        );
+        node.initial_html = html;
+        node.initial_opcode_frame = frame;
+        node.passed_markup = markup;
+    }
+
+    /// The component a placeholder names: `__c_counter_7`, or `__c_counter_7-2`
+    /// for its second use.
+    fn component_of_place(&self, placeholder_id: &str) -> Option<ComponentId> {
+        let id = placeholder_id.rsplit('_').next()?.split('-').next()?;
+        let id = ComponentId::new(id.parse().ok()?);
+        self.components.contains_key(&id).then_some(id)
+    }
+
+    /// Whether drawing `roots` can draw `id` more than once: it is written twice,
+    /// or once where the code around it can run twice. Read off the source, since
+    /// how many rows a page has is not known before the request.
+    fn may_draw_twice(&self, roots: &[ComponentId], id: ComponentId) -> bool {
+        let Some(compiled) = self.compiled_render_project.as_ref() else {
+            return true;
+        };
+        // How often each component is written in another, 2 standing for "many".
+        let mut written: HashMap<ComponentId, Vec<(ComponentId, u8)>> = HashMap::new();
+        let mut stack = roots.to_vec();
+        let mut seen: HashSet<ComponentId> = HashSet::new();
+        while let Some(parent) = stack.pop() {
+            if !seen.insert(parent) || self.tier_of(parent) == Some(Tier::C) {
+                continue;
+            }
+            let children = self.sorted_children(parent);
+            let Some(component) = self.components.get(&parent) else {
+                continue;
+            };
+            let module_spec = self.component_entry_for_project(component, &compiled.root);
+            let module = module_spec
+                .as_deref()
+                .and_then(|spec| compiled.project.module(spec));
+            let (Some(module_spec), Some(module)) = (module_spec, module) else {
+                return true;
+            };
+            let own = if module.functions.contains_key(&component.name) {
+                Some(component.name.as_str())
+            } else {
+                module.default_export.as_deref()
+            };
+            let mut found = Vec::new();
+            for (name, function) in &module.functions {
+                let is_own = Some(name.as_str()) == own;
+                // Another component of the file is a parent of its own.
+                if !is_own && name.starts_with(char::is_uppercase) {
+                    continue;
+                }
+                let mut elements = Elements::default();
+                function.body_stmts.visit_with(&mut elements);
+                found.extend(
+                    elements
+                        .found
+                        .into_iter()
+                        .map(|(tag, inside)| (tag, inside || !is_own)),
+                );
+            }
+            for (_, value) in &module.module_constants {
+                let mut elements = Elements::default();
+                value.visit_with(&mut elements);
+                found.extend(elements.found.into_iter().map(|(tag, _)| (tag, true)));
+            }
+            let mut times: HashMap<String, u8> = HashMap::new();
+            for (tag, many) in found {
+                let key = compiled.project.component_key_of_tag(&module_spec, &tag);
+                let count = times.entry(key).or_default();
+                *count = if many { 2 } else { (*count + 1).min(2) };
+            }
+            for child in children {
+                // A child no element names is drawn some other way.
+                let count = times.get(&self.island_key(child)).copied().unwrap_or(2);
+                written.entry(child).or_default().push((parent, count));
+                stack.push(child);
+            }
+        }
+        fn drawn(
+            id: ComponentId,
+            roots: &[ComponentId],
+            written: &HashMap<ComponentId, Vec<(ComponentId, u8)>>,
+            above: &mut Vec<ComponentId>,
+        ) -> u8 {
+            // A component that draws itself.
+            if above.contains(&id) {
+                return 2;
+            }
+            above.push(id);
+            let mut total = u8::from(roots.contains(&id));
+            for (parent, count) in written.get(&id).into_iter().flatten() {
+                if total >= 2 {
+                    break;
+                }
+                total += count * drawn(*parent, roots, written, above);
+            }
+            above.pop();
+            total.min(2)
+        }
+        drawn(id, roots, &written, &mut Vec::new()) >= 2
     }
 
     fn collect_tier_a_children(
@@ -1677,7 +1954,7 @@ impl<'a> ManifestBuilder<'a> {
         // Falls back to `None` + the existing fallback_html if the
         // compile path isn't available or render errors transiently.
         let (initial_html, initial_opcode_frame) = self
-            .render_tier_b_inline(component)
+            .render_tier_b_inline(component, &Value::Object(Default::default()))
             .map_or_else(|| (None, Vec::new()), |(html, bytes)| (Some(html), bytes));
 
         let component_key = self.shared_name_key(component);
@@ -1708,6 +1985,7 @@ impl<'a> ManifestBuilder<'a> {
             )),
             initial_html,
             initial_opcode_frame,
+            passed_markup: BTreeMap::new(),
         })
     }
 
@@ -1736,9 +2014,14 @@ impl<'a> ManifestBuilder<'a> {
         shared.then(|| component.id.as_u64())
     }
 
-    fn render_tier_b_inline(&self, component: &Component) -> Option<(String, Vec<u8>)> {
+    fn render_tier_b_inline(
+        &self,
+        component: &Component,
+        props: &Value,
+    ) -> Option<(String, Vec<u8>)> {
         let compiled = self.compiled_render_project.as_ref()?;
         let entry = self.component_entry_for_project(component, compiled.root.as_path())?;
+        let entry = compiled.project.entry_for(&entry, &component.name);
 
         let session = SessionId::random();
         let slot_store = Arc::new(SlotStore::new());
@@ -1753,7 +2036,7 @@ impl<'a> ManifestBuilder<'a> {
         let output = render_entry_with_broadcast(
             &compiled.project,
             entry.as_str(),
-            &Value::Object(Default::default()),
+            props,
             &slots,
             &broadcast,
             tx,
@@ -1831,10 +2114,12 @@ impl<'a> ManifestBuilder<'a> {
                 order: next_order(order_counter),
             },
             side_effects: metadata.effect_profile.side_effects,
+            reads_live: self.reads_live(id),
             // The rule a Tier-B node's props come from, applied to an island:
             // the serve path cannot tell the two apart, because both need the
             // request and neither can be rendered without one.
             dynamic_prop_keys: self.dynamic_prop_keys_for_component(component),
+            repeated: false,
         })
     }
 
@@ -1852,6 +2137,10 @@ impl<'a> ManifestBuilder<'a> {
         );
         let html = match self.render_static_component_html(component) {
             Ok(html) => html,
+            // Inside a live component this is a guess at the child, made without
+            // the props its parent gives it; the page draws the child itself, in
+            // the parent. One that needs its props is not a page with a hole.
+            Err(_) if parent_placeholder.is_some() => did_not_render(component),
             Err(error) => self.refuse_static_render(component, error),
         };
 
@@ -1933,6 +2222,7 @@ impl<'a> ManifestBuilder<'a> {
             self.static_render_project.as_ref(),
             self.resolve_component_path(component.file_path.as_str())
                 .as_deref(),
+            Some(component.name.as_str()),
             component.file_path.as_str(),
             props,
         )
@@ -1978,10 +2268,7 @@ impl<'a> ManifestBuilder<'a> {
                 module_path: component.file_path.clone(),
                 error,
             });
-        format!(
-            "<!-- albedo: {} did not render -->",
-            comment_safe(component.name.as_str())
-        )
+        did_not_render(component)
     }
 
     fn component_entry_for_project(&self, component: &Component, root: &Path) -> Option<String> {
@@ -2259,29 +2546,40 @@ fn discover_routes_from_components(
         .unwrap_or_default()
 }
 
-/// Look for any component file under `<some>/routes/<*>` and return
-/// the canonical absolute `<some>/routes/` directory. Tolerant of
-/// `\` vs `/` separators on Windows.
+/// The app's `routes/` directory: the outermost directory of that name, inside
+/// the project, that holds a component. Not the first one found, which could be
+/// `components/routes/`, or a folder the whole project sits in.
 fn infer_routes_dir(
     components: &HashMap<ComponentId, Component>,
     working_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    for component in components.values() {
-        let normalised = component.file_path.replace('\\', "/");
-        let Some(idx) = normalised.find("/routes/") else {
-            continue;
-        };
-        // `/routes/` is 8 chars; we want the path including `routes/`
-        // (no trailing slash) as the discovery root.
-        let prefix = &normalised[..idx + "/routes".len()];
-        let Some(absolute) = resolve_component_path(prefix, working_dir) else {
-            continue;
-        };
-        if absolute.is_dir() {
-            return Some(absolute);
-        }
-    }
-    None
+    let files: Vec<PathBuf> = components
+        .values()
+        .filter_map(|component| resolve_component_path(&component.file_path, working_dir))
+        .collect();
+    routes_dir_of(&files, working_dir)
+}
+
+fn routes_dir_of(files: &[PathBuf], project_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = files
+        .iter()
+        .filter_map(|file| {
+            let (base, inside) = project_dir
+                .and_then(|dir| Some((dir, file.strip_prefix(dir).ok()?)))
+                .unwrap_or((Path::new(""), file.as_path()));
+            let mut dir = base.to_path_buf();
+            for part in inside.parent()?.components() {
+                dir.push(part);
+                if part.as_os_str() == crate::routing::ROUTES_DIRNAME {
+                    return Some(dir);
+                }
+            }
+            None
+        })
+        .collect();
+    found.sort_by_key(|dir| (dir.components().count(), dir.clone()));
+    found.dedup();
+    found.into_iter().find(|dir| dir.is_dir())
 }
 
 fn build_static_render_project(
@@ -2292,12 +2590,21 @@ fn build_static_render_project(
         .values()
         .filter_map(|component| resolve_component_path(component.file_path.as_str(), working_dir))
         .collect::<Vec<_>>();
-    static_render_project_for_files(module_files)
+    static_render_project_for_files(module_files, working_dir)
 }
 
-/// The Phase J render project over a set of component files: rooted at their
-/// common ancestor, which is what the entries it renders are relative to.
-fn static_render_project_for_files(module_files: Vec<PathBuf>) -> Option<StaticRenderProject> {
+/// The Phase J render project over a set of component files: rooted at the
+/// directory `routes/` is in, or at the files' common ancestor when there is no
+/// such directory. That is what the entries it renders are relative to.
+///
+/// The server roots the same modules at the source directory, and a handler's id
+/// is made of its module's path. Rooted at the files alone, an app with every
+/// component under `routes/` had ids here that nothing at runtime answered to: its
+/// clicks were not found and its pages' `auth` was not applied to them.
+fn static_render_project_for_files(
+    module_files: Vec<PathBuf>,
+    project_dir: Option<&Path>,
+) -> Option<StaticRenderProject> {
     let mut module_files = module_files
         .into_iter()
         .filter(|path| path.is_file())
@@ -2316,6 +2623,12 @@ fn static_render_project_for_files(module_files: Vec<PathBuf>) -> Option<StaticR
     for path in module_files.iter().skip(1) {
         let parent = path.parent()?;
         root = common_ancestor(root, parent)?;
+    }
+    if let Some(source_dir) = routes_dir_of(&module_files, project_dir)
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        root = common_ancestor(root, source_dir)?;
     }
 
     let project = match ComponentProject::load_from_dir(&root) {
@@ -2343,6 +2656,14 @@ fn resolve_component_path(file_path: &str, working_dir: Option<&Path>) -> Option
     }
 }
 
+/// What stands where a component that could not be drawn would be.
+fn did_not_render(component: &Component) -> String {
+    format!(
+        "<!-- albedo: {} did not render -->",
+        comment_safe(component.name.as_str())
+    )
+}
+
 /// Render one Tier-A component to the HTML a page bakes for it.
 ///
 /// **The one Tier-A renderer.** The build calls it for every Tier-A component
@@ -2351,11 +2672,13 @@ fn resolve_component_path(file_path: &str, working_dir: Option<&Path>) -> Option
 /// visitor gets and not a look-alike. A second copy of this ladder is how the
 /// two would drift.
 ///
-/// `absolute` is the component's file on disk; `label` is how an error names it.
+/// `absolute` is the component's file on disk, `component` its name there
+/// (`None` draws the file's default); `label` is how an error names it.
 fn render_tier_a_html(
     compiled: Option<&CompiledRenderProject>,
     static_project: Option<&StaticRenderProject>,
     absolute: Option<&Path>,
+    component: Option<&str>,
     label: &str,
     props: &Value,
 ) -> Result<String, String> {
@@ -2383,6 +2706,10 @@ fn render_tier_a_html(
                 let slots = SessionSlotView::new(session, slot_store);
                 let opts = RenderOptions {
                     hook_compile: false,
+                };
+                let entry = match component {
+                    Some(name) => compiled.project.entry_for(&entry, name),
+                    None => entry,
                 };
                 match render_entry_with_bindings(
                     &compiled.project,
@@ -2419,6 +2746,10 @@ fn render_tier_a_html(
             )
         }));
     };
+    let entry = match component {
+        Some(name) => render_project.project.entry_for(&entry, name),
+        None => entry,
+    };
     match render_project.project.render_entry(entry.as_str(), props) {
         // Empty is allowed here too, and is returned as-is: both paths ran
         // without raising, so this component genuinely renders to nothing.
@@ -2441,10 +2772,11 @@ pub struct TierARenderer {
 
 impl TierARenderer {
     /// Load the render projects over `component_files` — absolute paths, the
-    /// component set a build scanned.
+    /// component set a build of the project at `project_dir` scanned.
     #[must_use]
-    pub fn load(component_files: &[PathBuf]) -> Self {
-        let static_project = static_render_project_for_files(component_files.to_vec());
+    pub fn load(project_dir: &Path, component_files: &[PathBuf]) -> Self {
+        let static_project =
+            static_render_project_for_files(component_files.to_vec(), Some(project_dir));
         let compiled = build_compiled_render_project(&static_project);
         Self {
             static_project,
@@ -2461,6 +2793,7 @@ impl TierARenderer {
             self.compiled.as_ref(),
             self.static_project.as_ref(),
             Some(file),
+            None,
             file.to_string_lossy().as_ref(),
             props,
         )
@@ -2915,7 +3248,15 @@ mod tests {
             id: layout_id,
             name: "RootLayout".to_string(),
         }];
-        let (nodes, map) = builder.collect_layout_islands(&chain, &mut order, &assets);
+        let (mut server_drawn, mut nodes) = (Vec::new(), Vec::new());
+        let map = builder.collect_layout_islands(
+            &chain,
+            &mut server_drawn,
+            &mut nodes,
+            &mut order,
+            &assets,
+        );
+        assert!(server_drawn.is_empty());
 
         assert_eq!(nodes.len(), 1, "the layout's Tier-C island is lifted");
         let node = &nodes[0];
@@ -2941,7 +3282,14 @@ mod tests {
         );
 
         // A layout with no island lifts nothing — no spurious blocks.
-        let (empty_nodes, empty_map) = builder.collect_layout_islands(&[], &mut order, &assets);
+        let mut empty_nodes = Vec::new();
+        let empty_map = builder.collect_layout_islands(
+            &[],
+            &mut server_drawn,
+            &mut empty_nodes,
+            &mut order,
+            &assets,
+        );
         assert!(empty_nodes.is_empty() && empty_map.is_empty());
     }
 

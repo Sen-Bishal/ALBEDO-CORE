@@ -7,7 +7,7 @@ use dom_render_compiler::bundler::emit::{
     BUNDLE_PRECOMPILED_MODULES_FILENAME, BUNDLE_ROUTE_PREFETCH_MANIFEST_FILENAME,
     BUNDLE_STATIC_SLICES_FILENAME,
 };
-use dom_render_compiler::bundler::react_islands::REACT_RUNTIME_URL;
+use dom_render_compiler::bundler::react_islands::{ReactIsland, REACT_RUNTIME_URL};
 use dom_render_compiler::hydration::payload::{
     build_hydration_payload, serialize_hydration_payload,
 };
@@ -21,14 +21,15 @@ use dom_render_compiler::manifest::schema::{
 };
 use dom_render_compiler::runtime::engine::BootstrapPayload;
 use dom_render_compiler::runtime::quickjs_engine::{
-    compile_client_island_module_with_npm, without_console, ClientNpmBindings, QuickJsEngine,
-    ReactIslandSsr,
+    compile_client_island_module_with_npm, entry_for_source, split_entry, without_console,
+    ClientNpmBindings, QuickJsEngine, ReactIslandSsr,
 };
 use dom_render_compiler::runtime::renderer::{
     inject_island_marker, RouteRenderRequest, ServerRenderer,
 };
+use dom_render_compiler::transforms::island_refs::{leave_places_for_islands, IslandRef};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const RENDER_MANIFEST_FILENAME: &str = "render-manifest.v2.json";
@@ -258,9 +259,9 @@ pub struct RequestIsland {
     pub dynamic_prop_keys: Vec<String>,
     /// How it was served at boot, which is how it is served again.
     pub render: IslandRender,
-    /// What the React islands of its route read live, when they read anything:
-    /// such an island is drawn on every request.
-    pub reads: Option<std::sync::Arc<crate::render::tier_b::ReactReads>>,
+    /// What the islands of its route read live, when it is one that reads: such
+    /// an island is drawn on every request.
+    pub reads: Option<std::sync::Arc<crate::render::tier_b::IslandReads>>,
 }
 
 /// The two ways an island reaches the page — see
@@ -272,8 +273,13 @@ pub enum IslandRender {
     /// under this render-entry spec.
     Binding { entry: String },
     /// Hydrated (A3): rendered through the engine pool under `plan_key`, and
-    /// hydrated from the props the markup carries.
-    Hydrate { plan_key: String, component_id: u64 },
+    /// hydrated from the props the markup carries. `entry` is what its `useId`
+    /// ids are named after.
+    Hydrate {
+        plan_key: String,
+        component_id: u64,
+        entry: String,
+    },
     /// Runs on React: rendered from its own bundle, inside a wrapper React
     /// hydrates as a root.
     React { plan_key: String, component_id: u64 },
@@ -446,6 +452,15 @@ pub fn mark_island_html(
     component_id: u64,
     request_props: Option<&serde_json::Value>,
 ) -> String {
+    // Nothing, or text, has no element for the browser to find. It is held in one
+    // of ours, which the client adopts from inside.
+    let held;
+    let html = if html.starts_with('<') {
+        html
+    } else {
+        held = format!("<div style=\"display:contents\" data-albedo-held>{html}</div>");
+        &held
+    };
     let marked = inject_island_marker(html, component_id);
     let Some(props) = request_props else {
         return marked;
@@ -464,6 +479,32 @@ pub fn mark_island_html(
         &format!("{marker} data-albedo-props=\"{escaped}\""),
         1,
     )
+}
+
+/// What tells the use of an island at `placeholder_id` from the page's first:
+/// `Some("2")` for `__c_counter_7-2`.
+#[must_use]
+pub fn island_copy(placeholder_id: &str) -> Option<&str> {
+    let (_, last) = placeholder_id.rsplit_once('_')?;
+    last.split_once('-').map(|(_, copy)| copy)
+}
+
+/// A marked island that is not the first of its kind on the page. Its `useId`
+/// ids are the first one's, so a label in it would point at the first one's
+/// input. The browser names them the same way, by the mark on the root.
+#[must_use]
+pub fn island_copy_html(marked: &str, component_id: u64, entry: &str, copy: &str) -> String {
+    let own = dom_render_compiler::runtime::eval::core::use_id_prefix(entry);
+    let mut html = marked.replace(&own, &format!("{own}{copy}-"));
+    let react = ReactIsland::id_prefix(component_id);
+    for before in [":", "_", "\u{ab}"] {
+        html = html.replace(
+            &format!("{before}{react}R"),
+            &format!("{before}{react}{copy}-R"),
+        );
+    }
+    let marker = format!(" data-albedo-island=\"{component_id}\"");
+    html.replacen(&marker, &format!("{marker} data-albedo-copy=\"{copy}\""), 1)
 }
 
 /// Make `js` safe to embed verbatim in an inline `<script>`: only `</` can
@@ -729,22 +770,24 @@ impl RendererRuntime {
             self.client_npm = stored;
             return;
         }
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let islands: Vec<ClientIsland<'_>> = self
+        let entries: std::collections::BTreeMap<String, &String> = self
             .manifest
             .routes
             .values()
             .flat_map(|route| &route.tier_c)
             .filter(|node| node.hydration_mode != HydrationMode::None)
             .filter_map(|node| index.get(&node.component_id, node.component_key))
-            .filter(|component| seen.insert(component.module_path.as_str()))
             .filter_map(|component| {
-                module_sources
-                    .get(&component.module_path)
-                    .map(|source| ClientIsland {
-                        module_path: component.module_path.as_str(),
-                        source: source.as_str(),
-                    })
+                let source = module_sources.get(&component.module_path)?;
+                let entry = entry_for_source(&component.module_path, source, &component.name);
+                Some((entry, source))
+            })
+            .collect();
+        let islands: Vec<ClientIsland<'_>> = entries
+            .iter()
+            .map(|(entry, source)| ClientIsland {
+                module_path: entry.as_str(),
+                source: source.as_str(),
             })
             .collect();
         self.client_npm = build_island_graph(root, &islands, &module_sources);
@@ -817,6 +860,8 @@ impl RendererRuntime {
             placeholder_id: String,
             component_id: u64,
             module_path: String,
+            /// Its module, with its name when that is not the module's default.
+            entry: String,
             source: String,
             trigger: HydrationTrigger,
             /// 4.8 · what the parent passed this island, from the manifest.
@@ -828,6 +873,9 @@ impl RendererRuntime {
             /// nobody is served.
             drawn_per_request: bool,
             dynamic_prop_keys: Vec<String>,
+            /// Drawn more than once on its route: each root carries its props.
+            repeated: bool,
+            reads_live: bool,
         }
 
         // Phase 1 — gather island metadata from the manifest (immutable borrows
@@ -838,7 +886,7 @@ impl RendererRuntime {
             String,
             Vec<IslandMeta>,
             Vec<String>,
-            Option<std::sync::Arc<crate::render::tier_b::ReactReads>>,
+            Option<std::sync::Arc<crate::render::tier_b::IslandReads>>,
         )> = Vec::new();
         for (path, route) in &self.manifest.routes {
             let route_claimed = claimed.get(path);
@@ -866,9 +914,11 @@ impl RendererRuntime {
                     placeholder_id: node.placeholder_id.clone(),
                     component_id: component.id,
                     module_path: component.module_path.clone(),
+                    entry: entry_for_source(&component.module_path, &module.code, &component.name),
                     source: module.code.clone(),
                     trigger: trigger_from_mode(node.hydration_mode),
-                    drawn_per_request: !node.dynamic_prop_keys.is_empty()
+                    drawn_per_request: node.reads_live
+                        || !node.dynamic_prop_keys.is_empty()
                         || route.tier_b.iter().any(|parent| {
                             node.position.parent_placeholder.as_ref()
                                 == Some(&parent.placeholder_id)
@@ -879,13 +929,15 @@ impl RendererRuntime {
                         node.component_key,
                     ),
                     dynamic_prop_keys: node.dynamic_prop_keys.clone(),
+                    repeated: node.repeated,
+                    reads_live: node.reads_live,
                 });
             }
             if !islands.is_empty() {
                 let reads = route
                     .react
                     .reads()
-                    .then(|| std::sync::Arc::new(crate::render::tier_b::ReactReads::of(route)));
+                    .then(|| std::sync::Arc::new(crate::render::tier_b::IslandReads::of(route)));
                 routes.push((path.clone(), islands, provider_paths(&index, route), reads));
             }
         }
@@ -932,11 +984,20 @@ impl RendererRuntime {
         let mut blocks = HashMap::new();
         for (path, islands, providers, reads) in routes {
             let mut placeholders = Vec::new();
-            let paths = || islands.iter().map(|island| island.module_path.as_str());
+            let paths = || islands.iter().map(|island| island.entry.as_str());
             let mut scripts = String::new();
             let on_react = paths().any(|path| self.client_npm.react_island(path).is_some());
             if self.client_npm.needs_small_runtime(paths()) {
                 scripts.push_str("<script src=\"/_albedo/client.js\"></script>");
+            }
+            let small_reads = islands.iter().any(|island| {
+                island.reads_live && self.client_npm.react_island(&island.entry).is_none()
+            });
+            if small_reads {
+                scripts.push_str(&format!(
+                    "<script src=\"{}\"></script>",
+                    dom_render_compiler::runtime::quickjs_engine::LIVE_RUNTIME_URL
+                ));
             }
             // The linker + host modules, then the package chunks, then the
             // islands. Plain `<script src>` tags execute in document order, and
@@ -962,10 +1023,12 @@ impl RendererRuntime {
             }
             let mut plan_islands = Vec::new();
             let mut request_islands = HashMap::new();
+            // One script however many times the route draws the island.
+            let mut compiled = HashSet::new();
 
             for island in &islands {
                 let react = self.client_npm.react_registration(
-                    &island.module_path,
+                    &island.entry,
                     island.component_id,
                     &providers,
                     &path,
@@ -985,18 +1048,26 @@ impl RendererRuntime {
                             IslandRender::Hydrate {
                                 plan_key: island_plan_key(&island.component_name),
                                 component_id: island.component_id,
+                                entry: island.entry.clone(),
                             }
                         },
-                        reads: reads.clone().filter(|_| react.is_some()),
+                        reads: reads
+                            .clone()
+                            .filter(|_| react.is_some() || island.reads_live),
                     },
                 );
                 let boot_props = boot_island_props(&island.props, &island.dynamic_prop_keys);
+                let mark = |html: String| match island_copy(&island.placeholder_id) {
+                    Some(copy) => island_copy_html(&html, island.component_id, &island.entry, copy),
+                    None => html,
+                };
+                let own_props = island.repeated.then_some(&boot_props);
                 if let Some(registration) = react {
                     // One that reads live data has none at boot; every request
                     // draws it.
                     let ssr = self
                         .client_npm
-                        .react_ssr(&island.module_path, island.component_id, &providers, &path)
+                        .react_ssr(&island.entry, island.component_id, &providers, &path)
                         .filter(|_| reads.is_none());
                     let said = self.island_ssr_failures.len();
                     let mut draw = || {
@@ -1015,7 +1086,7 @@ impl RendererRuntime {
                     };
                     placeholders.push((
                         island.placeholder_id.clone(),
-                        react_island_html(&html, island.component_id, None),
+                        mark(react_island_html(&html, island.component_id, own_props)),
                     ));
                     // T-0147 · what React mounts it with rides on its own
                     // descriptor in this route's payload, not in a script.
@@ -1035,7 +1106,7 @@ impl RendererRuntime {
                     continue;
                 }
                 let said = self.island_ssr_failures.len();
-                let mut draw = || self.render_island_html(&island.module_path, &boot_props);
+                let mut draw = || self.render_island_html(&island.entry, &boot_props);
                 let html = if island.drawn_per_request {
                     let html = without_console(draw);
                     self.island_ssr_failures.truncate(said);
@@ -1046,8 +1117,30 @@ impl RendererRuntime {
                 if let Some(html) = html {
                     placeholders.push((
                         island.placeholder_id.clone(),
-                        inject_island_marker(&html, island.component_id),
+                        mark(mark_island_html(&html, island.component_id, own_props)),
                     ));
+                }
+                plan_islands.push(HydrationIslandPlan {
+                    component_id: island.component_id,
+                    // The entry: what the server named its `useId` ids after.
+                    module_path: island.entry.clone(),
+                    // One that waits to be touched would show an old value until
+                    // it was.
+                    trigger: match island.trigger {
+                        HydrationTrigger::Interaction if island.reads_live => {
+                            HydrationTrigger::Idle
+                        }
+                        other => other,
+                    },
+                    dependencies: Vec::new(),
+                    // The props the SSR above rendered from, so the two agree. A
+                    // request that re-renders the island carries its own on the
+                    // markup, which the client prefers.
+                    props: boot_props.clone(),
+                    react: None,
+                });
+                if !compiled.insert(island.entry.clone()) {
+                    continue;
                 }
                 // The error carries the exact cause and used to be dropped by
                 // `if let Ok(…)`. Without the script the island never
@@ -1056,12 +1149,12 @@ impl RendererRuntime {
                 // That is indistinguishable from "the framework is broken"
                 // unless the reason is said out loud.
                 match compile_client_island_module_with_npm(
-                    &island.module_path,
+                    &island.entry,
                     &island.source,
                     island.component_id,
                     &module_sources,
                     self.client_npm
-                        .bindings_for(&island.module_path)
+                        .bindings_for(&island.entry)
                         .unwrap_or(&empty_npm_bindings),
                 ) {
                     Ok(iife) => {
@@ -1083,17 +1176,6 @@ impl RendererRuntime {
                          but never hydrate"
                     ),
                 }
-                plan_islands.push(HydrationIslandPlan {
-                    component_id: island.component_id,
-                    module_path: island.module_path.clone(),
-                    trigger: island.trigger,
-                    dependencies: Vec::new(),
-                    // The props the SSR above rendered from, so the two agree. A
-                    // request that re-renders the island carries its own on the
-                    // markup, which the client prefers.
-                    props: boot_props,
-                    react: None,
-                });
             }
 
             // Payload + bootstrap reuse the hydration crate's pure builders. The
@@ -1174,17 +1256,22 @@ impl RendererRuntime {
                 // notion of effects, so wiring it would render the bindings but
                 // silently drop the effect. Skip it here so it falls through to
                 // full A3 hydration, where `runEffects()` runs on mount.
-                if node.side_effects {
+                if node.side_effects || node.reads_live {
                     continue;
                 }
                 if index
                     .get(&node.component_id, node.component_key)
                     .is_some_and(|component| {
                         self.client_npm
-                            .react_island(&component.module_path)
+                            .react_island(&self.component_entry(component))
                             .is_some()
                     })
                 {
+                    continue;
+                }
+                // Its copies share the ids a binding finds its element and its
+                // state by, so only the first would answer.
+                if node.repeated {
                     continue;
                 }
                 // The manifest names the component; resolve it to the render-entry
@@ -1192,15 +1279,23 @@ impl RendererRuntime {
                 // won't match the project-relative module specs). T-0044: by
                 // module path as well as name, so two same-named islands in
                 // different modules each find their own entry.
-                let Some(entry) =
-                    index
-                        .get(&node.component_id, node.component_key)
-                        .and_then(|component| {
-                            compiled.module_spec_for(&component.module_path, &component.name)
-                        })
+                let Some((entry, component)) = index
+                    .get(&node.component_id, node.component_key)
+                    .and_then(|component| {
+                        let spec =
+                            compiled.module_spec_for(&component.module_path, &component.name)?;
+                        Some((
+                            compiled.entry_for(spec, &component.name),
+                            compiled.component_in_entry(spec, &component.name),
+                        ))
+                    })
                 else {
                     continue;
                 };
+                // The same for an effect in a hook of the app's own.
+                if component.is_some_and(|component| compiled.hooks_run_effects(component)) {
+                    continue;
+                }
 
                 // 4.8 · render from what the parent passed. `build_reactive_payload`
                 // always took props; it was only ever handed an empty object, so a
@@ -1209,7 +1304,7 @@ impl RendererRuntime {
                 let props = boot_island_props(&node.initial_props, &node.dynamic_prop_keys);
 
                 let slots = SessionSlotView::new(SessionId::random(), Arc::new(SlotStore::new()));
-                let payload = match compiled.build_reactive_payload(entry, &props, &slots) {
+                let payload = match compiled.build_reactive_payload(&entry, &props, &slots) {
                     // Binding mode requires at least one text/attr/derived binding
                     // driven by at least one client handler. Anything else (no
                     // handler, no slot read, structural-only) is not eligible —
@@ -1231,9 +1326,7 @@ impl RendererRuntime {
                     RequestIsland {
                         boot_props: node.initial_props.clone(),
                         dynamic_prop_keys: node.dynamic_prop_keys.clone(),
-                        render: IslandRender::Binding {
-                            entry: entry.to_string(),
-                        },
+                        render: IslandRender::Binding { entry },
                         reads: None,
                     },
                 );
@@ -1359,10 +1452,11 @@ impl RendererRuntime {
                     index
                         .get(&node.component_id, node.component_key)
                         .and_then(|component| {
-                            self.client_npm.react_island(&component.module_path)?;
-                            Some(component)
+                            let entry = self.component_entry(component);
+                            self.client_npm.react_island(&entry)?;
+                            Some((component, entry))
                         });
-                if let Some(component) = react {
+                if let Some((component, entry)) = react {
                     plan.entry(react_plan_key(
                         &dom_render_compiler::manifest::schema::qualified_component_name(
                             &node.component_id,
@@ -1374,12 +1468,8 @@ impl RendererRuntime {
                     .or_insert_with(|| {
                         crate::render::tier_b::TierBEntryPlan::for_react(
                             &component.module_path,
-                            self.client_npm.react_ssr(
-                                &component.module_path,
-                                component.id,
-                                &providers,
-                                path,
-                            ),
+                            self.client_npm
+                                .react_ssr(&entry, component.id, &providers, path),
                         )
                     });
                     continue;
@@ -1403,18 +1493,39 @@ impl RendererRuntime {
         plan
     }
 
-    /// Build the island client-reference map: every Tier-C island's module path
-    /// → the empty placeholder id (`__c_<slug>_<id>`) the server graph emits in
-    /// its place. Sourced from `route.tier_c` across all routes (the single
-    /// tiering source of truth); an island mounted in several routes resolves to
-    /// the same deterministic placeholder id, so first-writer-wins is exact.
-    fn island_client_reference_map(&self, index: &ComponentIndex<'_>) -> HashMap<String, String> {
-        let mut map = HashMap::new();
+    /// The entry that draws a component of the manifest: its module, with its
+    /// name when it is not the module's default.
+    fn component_entry(&self, component: &ComponentManifestEntry) -> String {
+        match self
+            .renderer
+            .module_registry()
+            .module(&component.module_path)
+        {
+            Some(module) => entry_for_source(&component.module_path, &module.code, &component.name),
+            None => component.module_path.clone(),
+        }
+    }
+
+    /// Build the island client-reference map: every module with Tier-C islands →
+    /// each of them, with the placeholder id (`__c_<slug>_<id>`) the server graph
+    /// emits in its place. Sourced from `route.tier_c` across all routes (the
+    /// single tiering source of truth); an island mounted in several routes has
+    /// the same deterministic placeholder id in all of them.
+    fn island_client_reference_map(
+        &self,
+        index: &ComponentIndex<'_>,
+    ) -> HashMap<String, Vec<IslandRef>> {
+        let mut map: HashMap<String, Vec<IslandRef>> = HashMap::new();
         for route in self.manifest.routes.values() {
             for node in &route.tier_c {
                 if let Some(component) = index.get(&node.component_id, node.component_key) {
-                    map.entry(component.module_path.clone())
-                        .or_insert_with(|| node.placeholder_id.clone());
+                    let islands = map.entry(component.module_path.clone()).or_default();
+                    if islands.iter().all(|one| one.component != component.name) {
+                        islands.push(IslandRef {
+                            component: component.name.clone(),
+                            placeholder_id: node.placeholder_id.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -1435,7 +1546,7 @@ impl RendererRuntime {
         &self,
         plan: &mut crate::render::tier_b::TierBRenderPlan,
         index: &ComponentIndex<'_>,
-        island_modules: &HashMap<String, String>,
+        island_modules: &HashMap<String, Vec<IslandRef>>,
         compiled: Option<&dom_render_compiler::runtime::CompiledProject>,
         key: &str,
         component_name: &str,
@@ -1454,6 +1565,7 @@ impl RendererRuntime {
             return;
         };
         let entry = component.module_path.clone();
+        let drawn_entry = self.component_entry(component);
 
         // The component's `useSharedSlot` topics, resolved once at boot so the
         // request path only has to read their current values.
@@ -1468,10 +1580,13 @@ impl RendererRuntime {
         let (mut shared_topics, mut shared_sources) = match compiled {
             Some(project) => match project.module_spec_for(&component.module_path, &component.name)
             {
-                Some(spec) => (
-                    project.shared_slot_topics_for_entry(spec),
-                    project.shared_slot_sources_for_entry(spec),
-                ),
+                Some(spec) => {
+                    let spec = project.entry_for(spec, &component.name);
+                    (
+                        project.shared_slot_topics_for_entry(&spec),
+                        project.shared_slot_sources_for_entry(&spec),
+                    )
+                }
                 None => (Vec::new(), Vec::new()),
             },
             None => (Vec::new(), Vec::new()),
@@ -1494,22 +1609,20 @@ impl RendererRuntime {
             }
         };
 
+        // The islands of a module this render leaves places for. Never the one it
+        // draws: a component that is its own placeholder draws nothing.
+        let places_in = |specifier: &str| -> Vec<IslandRef> {
+            island_modules
+                .get(specifier)
+                .into_iter()
+                .flatten()
+                .filter(|one| specifier != entry || one.component != component.name)
+                .cloned()
+                .collect()
+        };
+
         let mut modules = Vec::with_capacity(order.len());
         for specifier in &order {
-            // A Tier-C island in a server component's dependency graph is a
-            // client reference: swap its body for the stub so island code never
-            // runs in the pool engines — only the empty placeholder is emitted,
-            // then filled by the serve-time island pass. The entry itself is a
-            // Tier-B page (never an island), so it is never substituted.
-            if specifier != &entry {
-                if let Some(placeholder_id) = island_modules.get(specifier) {
-                    modules.push((
-                        specifier.clone(),
-                        crate::render::tier_b::island_client_reference_stub(placeholder_id),
-                    ));
-                    continue;
-                }
-            }
             let Some(module) = self.renderer.module_registry().module(specifier) else {
                 tracing::warn!(
                     target: "albedo.renderer",
@@ -1519,7 +1632,35 @@ impl RendererRuntime {
                 );
                 return;
             };
-            modules.push((specifier.clone(), module.code.clone()));
+            // A Tier-C island in a server component's dependency graph is a
+            // client reference: its body is swapped for a placeholder so island
+            // code never runs in the pool engines — only the empty placeholder is
+            // emitted, then filled by the serve-time island pass. Whatever else
+            // its file exports is the server's as it stands.
+            let islands = places_in(specifier);
+            let code = if islands.is_empty() {
+                module.code.clone()
+            } else {
+                match leave_places_for_islands(
+                    specifier,
+                    &module.code,
+                    &islands,
+                    specifier != &entry,
+                ) {
+                    Ok(code) => code,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "albedo.renderer",
+                            key = %key,
+                            specifier = %specifier,
+                            error = %err,
+                            "an island's module did not parse; render plan skipped"
+                        );
+                        return;
+                    }
+                }
+            };
+            modules.push((specifier.clone(), code));
         }
 
         // The absolute→project-relative bridge for anchor ids. Same lookup the
@@ -1546,15 +1687,13 @@ impl RendererRuntime {
             // What it draws reads topics too, and is drawn in the same render:
             // one left out of the seed is blank until the page goes live. An
             // island is not drawn here, so its own render seeds it.
-            let drawn = modules
-                .iter()
-                .map(|(specifier, _)| specifier)
-                .filter(|one| **one == entry || !island_modules.contains_key(one.as_str()));
-            for specifier in drawn {
+            for (specifier, _) in &modules {
+                let islands = places_in(specifier);
                 let in_module = index
                     .all
                     .iter()
-                    .filter(|candidate| &candidate.module_path == specifier);
+                    .filter(|candidate| &candidate.module_path == specifier)
+                    .filter(|candidate| islands.iter().all(|one| one.component != candidate.name));
                 for compiled in in_module.filter_map(|one| {
                     let spec = project.module_spec_for(&one.module_path, &one.name)?;
                     project.component_in_entry(spec, &one.name)
@@ -1589,7 +1728,7 @@ impl RendererRuntime {
         plan.insert(
             key.to_string(),
             crate::render::tier_b::TierBEntryPlan {
-                entry,
+                entry: drawn_entry,
                 modules,
                 shared_topics,
                 shared_sources,
@@ -1615,17 +1754,14 @@ impl RendererRuntime {
     ///
     /// `props` is `Value::Null` for an island nobody passed anything, which
     /// lowers to `{}` — the historical behaviour, and still the right one.
-    fn render_island_html(
-        &mut self,
-        module_path: &str,
-        props: &serde_json::Value,
-    ) -> Option<String> {
+    fn render_island_html(&mut self, entry: &str, props: &serde_json::Value) -> Option<String> {
+        let module_path = split_entry(entry).0;
         let props_json = match props {
             serde_json::Value::Null => "{}".to_string(),
             other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
         };
         let request = RouteRenderRequest {
-            entry: module_path.to_string(),
+            entry: entry.to_string(),
             props_json,
             module_order: Vec::new(),
             hydration_payload: None,
@@ -2010,8 +2146,8 @@ export default function Page() {
             let references = runtime.island_client_reference_map(&super::ComponentIndex::new(
                 &runtime.manifest.components,
             ));
-            assert_eq!(references[&live], "c-0");
-            assert_eq!(references[&still], "c-7");
+            assert_eq!(references[&live][0].placeholder_id, "c-0");
+            assert_eq!(references[&still][0].placeholder_id, "c-7");
             // Reordering the manifest cannot change key-based lookup or topic ownership.
             runtime.manifest.components.reverse();
         }

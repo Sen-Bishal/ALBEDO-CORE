@@ -155,7 +155,7 @@ impl Renderers {
             .iter()
             .map(|component| absolute_module(&opts.project_dir, &component.module_path))
             .collect();
-        let tier_a = TierARenderer::load(&files);
+        let tier_a = TierARenderer::load(&opts.project_dir, &files);
         let mut quickjs = RendererRuntime::from_artifacts_dir(opts.dist_dir.clone())
             .map_err(|err| format!("the server's renderer did not load: {err}"))?;
         quickjs.install_npm_bundles(npm);

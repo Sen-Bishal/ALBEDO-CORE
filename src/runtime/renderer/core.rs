@@ -161,7 +161,8 @@ impl ModuleRegistry {
             return Ok(unique_stable(requested.to_vec()));
         }
 
-        self.resolve_topological_order(entry)
+        // An entry may name one component of its module.
+        self.resolve_topological_order(crate::runtime::quickjs_engine::split_entry(entry).0)
     }
 
     pub fn module(&self, specifier: &str) -> Option<&RegisteredModule> {

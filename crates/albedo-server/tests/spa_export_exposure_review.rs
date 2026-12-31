@@ -185,7 +185,6 @@ fn static_export_refuses_an_action_form_and_preserves_the_previous_export() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "T-0150: static export refuses a page with a client island instead of copying its island assets"]
 async fn static_export_copies_each_compiled_island_url_named_by_the_page() {
     let app = app(true);
     let (server, base) = serve(&app).await;
@@ -238,4 +237,96 @@ async fn static_export_copies_each_compiled_island_url_named_by_the_page() {
     if let Some(data) = page_data(&html) {
         assert_eq!(data["csrf"], "");
     }
+}
+
+/// A page that holds state and declares the action its own form posts to. Its
+/// script carried the whole file and the helpers it imports, so the action's
+/// source and the constants beside it were at a public URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_script_carries_an_actions_source_and_the_action_still_runs() {
+    let app = app(false);
+    write(
+        &app.dir,
+        "src/lib/pay.ts",
+        "import { suffix } from './words';
+export function sign(text) { return 'helper-of-the-server' + suffix(text); }
+",
+    );
+    write(
+        &app.dir,
+        "src/lib/words.ts",
+        "export function suffix(text) { return text + '!'; }
+",
+    );
+    write(
+        &app.dir,
+        "src/routes/index.tsx",
+        "import { action, useState } from 'albedo';
+import { sign } from '../lib/pay';
+import { suffix } from '../lib/words';
+const KEY = 'sk-hard-coded';
+export const save = action(({ form }) => ({ ok: sign(KEY.length + form.n) }));
+export default function Page() {
+  const [n, setN] = useState(0);
+  return <main><button onClick={() => setN(n + 1)}>{suffix('n' + n)}</button><form action=\"action:save\" method=\"POST\"><input name=\"n\" /></form></main>;
+}
+",
+    );
+    let (_server, base) = serve(&app).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let response = client.get(format!("{base}/")).send().await.expect("page");
+    let cookie = response
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .expect("session cookie")
+        .to_string();
+    let html = response.text().await.expect("HTML");
+    let mut sent = html.clone();
+    let mut islands = 0;
+    for url in script_urls(&html) {
+        islands += usize::from(url.starts_with("/_albedo/i/"));
+        sent.push_str(
+            &reqwest::get(format!("{base}{url}"))
+                .await
+                .expect("script")
+                .text()
+                .await
+                .expect("text"),
+        );
+    }
+    assert_eq!(islands, 1, "the page has one island script: {html}");
+    assert!(sent.contains("suffix"), "the island keeps what it uses");
+    for secret in ["sk-hard-coded", "helper-of-the-server"] {
+        assert!(!sent.contains(secret), "`{secret}` reaches the browser");
+    }
+
+    let csrf = page_data(&html).expect("page data")["csrf"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let answer = client
+        .post(format!("{base}/_albedo/action/save"))
+        .header("cookie", cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("accept", "application/json")
+        .body(format!("_csrf={csrf}&n=7"))
+        .send()
+        .await
+        .expect("action");
+    let status = answer.status();
+    let said = format!(
+        "{:?} {}",
+        answer.headers().clone(),
+        answer.text().await.expect("text")
+    );
+    assert!(
+        status.is_success() || status.is_redirection(),
+        "{status}: {said}"
+    );
+    assert!(said.contains("helper-of-the-server137"), "{status}: {said}");
 }

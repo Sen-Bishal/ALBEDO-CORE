@@ -714,7 +714,7 @@ impl CompiledProject {
             let mut per_module = Vec::with_capacity(module.action_declarations.len());
             for declaration in &module.action_declarations {
                 let action_id = allocate_form_action_id(&declaration.name);
-                let synthetic_function = format!("__action__{}", declaration.name);
+                let synthetic_function = format!("{ACTION_FUNCTION_PREFIX}{}", declaration.name);
                 let synthetic_component = CompiledComponent {
                     module_spec: module_spec.clone(),
                     function_name: synthetic_function.clone(),
@@ -1462,6 +1462,15 @@ impl CompiledProject {
         self.handlers.keys().copied()
     }
 
+    /// The ids among [`Self::handler_proxy_ids`] that belong to an element's own
+    /// `onClick` and the like, rather than to a declared `action()`.
+    pub fn inline_handler_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.handlers
+            .iter()
+            .filter(|(_, handler)| !handler.function_name.starts_with(ACTION_FUNCTION_PREFIX))
+            .map(|(id, _)| *id)
+    }
+
     /// Phase O.2 · sorted, deduplicated topic keys referenced by any
     /// `useSharedSlot` call across every component in this project.
     /// Server-side wiring iterates this to pre-register topics with
@@ -1508,7 +1517,31 @@ impl CompiledProject {
     /// from another of the app's.
     #[must_use]
     pub fn hooks_called_by(&self, component: &CompiledComponent) -> Vec<&CompiledComponent> {
-        let mut out: Vec<&CompiledComponent> = Vec::new();
+        self.own_hooks(component)
+            .iter()
+            .filter_map(|(module_spec, name)| self.component_meta(module_spec, name))
+            .collect()
+    }
+
+    /// Does one of the app's own hooks `component` calls run an effect? The
+    /// component's own profile covers only the effects written in it.
+    #[must_use]
+    pub fn hooks_run_effects(&self, component: &CompiledComponent) -> bool {
+        self.own_hooks(component).iter().any(|(module_spec, name)| {
+            self.module(module_spec)
+                .and_then(|module| module.functions.get(name))
+                .is_some_and(|hook| {
+                    hook_calls(&hook.body_stmts).iter().any(|call| {
+                        let call = call.rsplit('.').next().unwrap_or(call);
+                        crate::parser::is_effect_hook_call(call)
+                    })
+                })
+        })
+    }
+
+    /// `(module, name)` of every hook of the app `component` reaches.
+    fn own_hooks(&self, component: &CompiledComponent) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut queue = vec![(
             component.module_spec.clone(),
@@ -1526,7 +1559,7 @@ impl CompiledProject {
             };
             if (&module_spec, &function_name) != (&component.module_spec, &component.function_name)
             {
-                out.extend(self.component_meta(&module_spec, &function_name));
+                out.push((module_spec.clone(), function_name.clone()));
             }
             for name in hook_calls(&function.body_stmts) {
                 // `hooks.useRows()`: the namespace's module exports it.
@@ -1554,7 +1587,126 @@ impl CompiledProject {
         self.project.module_source(entry)
     }
 
-    /// The compiled component an `entry`'s module exports by default.
+    /// The entry that renders `component` of `entry`'s module
+    /// ([`ComponentProject::entry_for`]).
+    #[must_use]
+    pub fn entry_for(&self, entry: &str, component: &str) -> String {
+        self.project.entry_for(entry, component)
+    }
+
+    /// The key the component behind `tag` in `module_spec` is known by to the
+    /// build (see [`ComponentProject::island_key`]).
+    pub(crate) fn component_key_of_tag(&self, module_spec: &str, tag: &str) -> String {
+        self.project.island_key(module_spec, tag)
+    }
+
+    /// What is wrong with the events of a component whose handlers run on the
+    /// server, one line each. See [`crate::preflight::server_events`].
+    ///
+    /// A handler is run from its source when the event arrives. State, imports,
+    /// module constants and this request's `user` are there; what the component
+    /// had while it was being drawn (its other props, its locals, a loop's item)
+    /// is not, and the click answered 500.
+    #[must_use]
+    pub fn server_event_problems(&self, module_path: &str, function_name: &str) -> Vec<String> {
+        const FROM_THE_REQUEST: [&str; 3] = ["user", "form", "origin"];
+        let Some(module_spec) = self.module_spec_for(module_path, function_name) else {
+            return Vec::new();
+        };
+        let (Some(component), Some(function)) = (
+            self.component_meta(module_spec, function_name),
+            self.project
+                .modules()
+                .get(module_spec)
+                .and_then(|module| module.functions.get(function_name)),
+        ) else {
+            return Vec::new();
+        };
+        let mut drawn = crate::transforms::events::names_declared_in(&function.body_stmts);
+        for param in &function.params {
+            match param {
+                ParamBinding::Ident(name) => {
+                    drawn.insert(name.clone());
+                }
+                ParamBinding::Object(fields) => {
+                    drawn.extend(fields.iter().map(|(_, local)| local.clone()));
+                }
+                ParamBinding::Ignore => {}
+            }
+        }
+        drawn.retain(|name| {
+            !component.value_slots.contains_key(name)
+                && !component.setter_slots.contains_key(name)
+                && !FROM_THE_REQUEST.contains(&name.as_str())
+        });
+
+        let site = format!("{module_spec} ({function_name})");
+        let mut problems = Vec::new();
+        for handler in &component.handlers {
+            let mut missing: Vec<String> = collect_free_idents_in_handler_body(&handler.body)
+                .into_iter()
+                .filter(|name| drawn.contains(name))
+                .filter(|name| {
+                    !matches!(&handler.event_param, HandlerEventParam::Ident(event) if event == name)
+                })
+                .map(|name| format!("`{name}`"))
+                .collect();
+            missing.sort();
+            if !missing.is_empty() {
+                problems.push(format!(
+                    "{site}: its `{}` handler reads {}",
+                    handler.event_name,
+                    missing.join(", ")
+                ));
+            }
+        }
+        for event in
+            crate::transforms::events::unconnected_events(&function.body_stmts, &component.handlers)
+        {
+            problems.push(format!(
+                "{site}: a `{event}` handler is written inside a loop or after `&&`, where it is \
+                 never connected (`condition ? <button …/> : null` is)"
+            ));
+        }
+        problems
+    }
+
+    /// The actions a component that runs in the browser names outside a string:
+    /// there is no action in a browser to call.
+    pub fn actions_used_in_browser(&self, module_path: &str, function_name: &str) -> Vec<String> {
+        let Some(module_spec) = self.module_spec_for(module_path, function_name) else {
+            return Vec::new();
+        };
+        let Some(function) = self
+            .project
+            .modules()
+            .get(module_spec)
+            .and_then(|module| module.functions.get(function_name))
+        else {
+            return Vec::new();
+        };
+        let given: std::collections::HashSet<&String> = function
+            .params
+            .iter()
+            .flat_map(|param| match param {
+                ParamBinding::Ident(name) => vec![name],
+                ParamBinding::Object(fields) => fields.iter().map(|(_, local)| local).collect(),
+                ParamBinding::Ignore => Vec::new(),
+            })
+            .collect();
+        crate::transforms::events::names_written_in(&function.body_stmts)
+            .into_iter()
+            .filter(|name| !given.contains(name))
+            .filter_map(|name| {
+                let (file, action) = self.project.action_named(module_spec, &name)?;
+                Some(format!(
+                    "{module_spec} ({function_name}) uses `{name}`, the action `{action}` of {file}"
+                ))
+            })
+            .collect()
+    }
+
+    /// The compiled component an `entry` renders.
     fn entry_component(&self, entry: &str) -> Option<&CompiledComponent> {
         let (module_spec, function_name) = self.project.resolve_entry_component(entry)?;
         self.component_meta(&module_spec, &function_name)
@@ -2702,9 +2854,10 @@ impl CompiledProject {
         let host_json = serde_json::to_string(&Value::Object(host))
             .map_err(|err| anyhow!("failed to encode host seed for quickjs render: {err}"))?;
 
+        let drawn = self.entry_for(&module_spec, &function_name);
         let rendered = engine
-            .render_component_with_host(&module_spec, &props_json, &host_json)
-            .map_err(|err| anyhow!("quickjs render of '{module_spec}' failed: {err}"))?;
+            .render_component_with_host(&drawn, &props_json, &host_json)
+            .map_err(|err| anyhow!("quickjs render of '{drawn}' failed: {err}"))?;
 
         Ok(RenderOutput {
             html: rendered.html,
@@ -3532,6 +3685,9 @@ fn extract_param_names(function: &ComponentFunction) -> Vec<String> {
     }
     out
 }
+
+/// What the function name of a declared `action()` starts with here.
+const ACTION_FUNCTION_PREFIX: &str = "__action__";
 
 /// The request-scoped props — `params`, `query`, `user` — this component **provably**
 /// reads off its props object. See [`CompiledProject::layouts_reading_request`]

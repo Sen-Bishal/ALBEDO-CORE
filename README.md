@@ -30,13 +30,13 @@ One command picks the build for your machine, checks it against the release's
 Linux:
 
 ```sh
-curl -fsSL https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.5/install.sh | ALBEDO_VERSION=v1.1.0-rc.5 sh
+curl -fsSL https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.6/install.sh | ALBEDO_VERSION=v1.1.0-rc.6 sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-$env:ALBEDO_VERSION = "v1.1.0-rc.5"; irm https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.5/install.ps1 | iex
+$env:ALBEDO_VERSION = "v1.1.0-rc.6"; irm https://github.com/Sen-Bishal/albedo-core/releases/download/v1.1.0-rc.6/install.ps1 | iex
 ```
 
 These commands name the version because every release so far is a pre-release,
@@ -129,9 +129,10 @@ Guides: [Supabase](./docs/supabase.md) · [Firebase](./docs/firebase.md) ·
 ### Live data
 
 - `useSharedSlot("topic")` reads a value every open page shares, and
-  `broadcast("topic", next)` in an action changes it. A value shown
-  on its own in an element, `<b>{count}</b>`, updates in every open tab with no
-  polling and no subscription code; so does whatever an island draws from it.
+  `broadcast("topic", next)` in an action changes it. An element's text,
+  `<b>{count}</b>` or `<p>now {count || 0}</p>`, updates in every open tab with no
+  polling and no subscription code. In a browser component, so does everything it
+  draws, lists too.
 - The value lives in the server's memory. It is there until the process
   restarts, and belongs in your data service if it has to outlast that.
 - A client subscribes to the route it is on, not to every topic in the app.
@@ -244,9 +245,15 @@ into the config file.
 
 - **Nothing is stored here.** `broadcast` values are in one process's memory: a
   restart clears them, and two processes do not share them.
-- **A list drawn by the server from a shared value does not redraw itself** in
-  open pages; numbers and text do. Draw the list in a component that holds state,
-  and it does too.
+- **What the server draws follows a shared value only in an element that holds
+  nothing but text**: `<p>now {count || 0}</p>`, `<p>{job.done} of {job.all}</p>`. A
+  list, a sum, a second shared value, a prop or another element in there, and it stays
+  as it was until the page is loaded again. Put the value in a `<span>` of its own, or
+  draw it in a browser component (one with an effect): everything that draws follows,
+  lists too.
+- **State held on the server** (a component with `useState` that also calls
+  `useSharedSlot` or `broadcast`) shows a change only where it stands alone:
+  `<b>{n}</b>`, not `at {n}`.
 - **Accounts kept elsewhere** last as long as the service's token: signing
   someone out there takes effect here when their token expires.
 - **Some configuration belongs to the full ALB'DO** and is refused at build by
@@ -262,15 +269,14 @@ into the config file.
 - **Pages that call out run again from the top** each time an answer arrives, with
   earlier answers replayed, so calls that do not need each other belong in one
   `Promise.all`.
-- **Use an interactive component once per page.** If a page uses the same component
-  twice and it holds state (`useState`) or answers clicks, only one copy responds,
-  and on a page built ahead of time every copy shows the last one's props. To repeat
-  one, `map` over a list held in `useState` inside a single component: those copies
-  each work. Components that only display are not affected.
-- **A component whose click runs on the server** (one that calls `broadcast`)
-  **needs its own file.**
-  Declared in the page's file, it does nothing. A component with `useState` works
-  in either place.
+- **A click that runs on the server** (one that calls `broadcast`) **cannot read the
+  component's props**, or sit inside a `map` or after `&&`. It has the component's
+  state, imports, module constants and `user`. The build refuses the rest by name;
+  send the value with a form and check it in the action.
+- **A browser component cannot call an action as a function.** The build says so.
+  Post a form to the action, or `fetch` an endpoint.
+- **Markup between an interactive component's tags** (`<Panel><b>…</b></Panel>`) does
+  not reach it from a page. Pass text in a prop, or draw it inside the component.
 - **`useContext` goes before the first `await`** in an async component. After it the
   render stops with an error that says so; read the value first, or pass it down as
   a prop.

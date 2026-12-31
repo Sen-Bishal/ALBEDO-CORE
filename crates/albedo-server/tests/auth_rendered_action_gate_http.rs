@@ -825,6 +825,11 @@ async fn review_nested_handler_route(source: &str, function: &str, route: &str) 
     let work = tempfile::tempdir().unwrap();
     let app = review_app(work.path(), home.path());
     fs::write(app.join("src/components/Panel.tsx"), source).unwrap();
+    fs::write(
+        app.join("src/components/Other.tsx"),
+        "export function Vote() { return <b>other_vote</b>; }\n",
+    )
+    .unwrap();
     fs::write(app.join("src/routes/notes.tsx"), route).unwrap();
     run_ok(cli(home.path(), &app).arg("build"));
     let member = session_cookie();
@@ -915,10 +920,8 @@ async fn review_import_after_route_component_handler_is_gated() {
 }
 
 #[tokio::test]
-#[ignore = "T-0084: the QuickJS loader cannot resolve a module's import of itself (`__ALBEDO_MODULE_MISSING__:src/components/Panel`), so the Tier-B render of `Inner` fails; the walk and the gate are right (the route lists `Inner:click#0`)"]
 async fn review_same_module_import_alias_handler_is_gated() {
-    // A named Tier-B child reached through a self import. The render fails in
-    // the Tier-B engine's loader (T-0084), not in the component graph.
+    // A named Tier-B child reached through a self import.
     review_nested_handler(
         "import { Inner as Child } from './Panel';\nexport function Inner() { return <button onClick={() => broadcast('guestbook', (all) => [...(all || []), { id: String((all || []).length), message: 'nested_handler_write' }])}>real_rendered_button</button>; }\nexport default function Panel() { return <Child />; }\n",
         "Inner",
@@ -1015,7 +1018,6 @@ async fn review_erased_type_query_does_not_expose_private_sibling_handler() {
 }
 
 #[tokio::test]
-#[ignore = "T-0085: the static evaluator rejects namespace JSX tags before rendering the correctly walked child"]
 async fn review_namespace_binding_handler_is_gated() {
     review_nested_handler_route(
         "export function Liker() { return <button onClick={() => broadcast('guestbook', (all) => [...(all || []), { id: String((all || []).length), message: 'nested_handler_write' }])}>real_rendered_button</button>; }\nexport function Spare() { return <span>unused</span>; }\n",
@@ -1817,32 +1819,20 @@ async fn review_reexport_collision_gates_the_handler_that_actually_renders() {
         .text()
         .await
         .unwrap();
-    // The static evaluator would render the private declaration, real ES the
-    // public export; today the Tier-B render of this page errors
-    // (`data-albedo-error`), a render bug apart from the gate. The gate must
-    // hold whichever declaration renders, so the page must not be required
-    // to show the button here.
-    assert!(
-        private.contains("data-albedo-tier") || private.contains("collision_private_button"),
-        "{private}"
-    );
+    // `Panel.tsx` exports the public one under that name; its own `Vote` is
+    // private to the file, whatever it is called.
+    assert!(private.contains("public_vote"), "{private}");
+    assert!(!private.contains("collision_private_button"), "{private}");
     let proxy =
         dom_render_compiler::runtime::allocate_proxy_id("components/Panel.tsx", "Vote", "click", 0);
     let stranger = click_handler(&client, &base, "/sign-in", "", proxy).await;
     let rows = guestbook(&client, &base).await;
-    let control = click_handler(&client, &base, "/notes", &member, proxy).await;
-    let exposure = review_exposure(home.path(), &app);
-    let action = review_action(&exposure, "Vote (onClick)");
+    let member = click_handler(&client, &base, "/sign-in", &member, proxy).await;
     drop(server);
-    assert!(control.is_success(), "member control: {control}");
-    assert_eq!(
-        stranger,
-        StatusCode::UNAUTHORIZED,
-        "the rendered handler must keep its gate; anonymous row persisted: {}; exposure: {action}",
-        rows.contains("reexport_collision_write")
-    );
+    // No page draws the private button, so there is nobody it answers.
+    assert_eq!(stranger, StatusCode::NOT_FOUND);
+    assert_eq!(member, StatusCode::NOT_FOUND);
     assert!(!rows.contains("reexport_collision_write"));
-    assert_eq!(action["declared_on"], serde_json::json!(["/notes"]));
 }
 
 /// T-0082 verify (CTO, 6 Dec) · a gated page renders `Panel`, whose private
@@ -2310,4 +2300,59 @@ async fn cto_forward_ref_same_file_handler_is_gated() {
         Some("Liker"),
     )
     .await;
+}
+
+/// A tag chosen while rendering is still a component this page draws: its button
+/// works, and has the page's gate.
+#[tokio::test]
+async fn a_tag_chosen_at_render_keeps_its_handler_and_its_gate() {
+    review_nested_handler_route(
+        "export function Liker() { return <button onClick={() => broadcast('guestbook', (all) => [...(all || []), { id: String((all || []).length), message: 'nested_handler_write' }])}>real_rendered_button</button>; }\nexport function Spare() { return <span>unused</span>; }\n",
+        "Liker",
+        "import { Liker, Spare } from '../components/Panel';\nexport const auth = 'required';\nexport default function Notes({ user }) { const Tag = user ? Liker : Spare; return <Tag />; }\n",
+    ).await;
+}
+
+/// T-0086 · a file with its own private `Vote`, beside another file's exported
+/// one, both reached through a barrel: each page draws and gates its own.
+#[tokio::test]
+async fn a_private_name_shared_with_another_files_export_is_gated() {
+    review_nested_handler_route(
+        "function Vote() { return <button onClick={() => broadcast('guestbook', (all) => [...(all || []), { id: String((all || []).length), message: 'nested_handler_write' }])}>real_rendered_button</button>; }\nexport function Panel() { return <Vote />; }\n",
+        "Vote",
+        "import { Panel } from '../components/Panel';\nimport { Vote } from '../components/Other';\nexport const auth = 'required';\nexport default function Notes() { return <main><Panel /><Vote /></main>; }\n",
+    ).await;
+}
+
+/// An app with every component under `routes/`. The build rooted its modules one
+/// directory lower than the server does, so the ids it listed for the page were
+/// not the ones the server answers to, and the page's `auth` covered nothing.
+#[tokio::test]
+async fn a_pages_own_handler_is_gated_when_every_component_is_a_page() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let app = review_app(work.path(), home.path());
+    fs::remove_dir_all(app.join("src")).unwrap();
+    for (path, source) in [
+        ("src/routes/index.tsx", "export default function Home() { return <main>home</main>; }\n"),
+        ("src/routes/sign-in.tsx", SIGN_IN),
+        ("src/routes/notes.tsx", "import { broadcast, useSharedSlot } from 'albedo';\nexport const auth = 'required';\nexport default function Notes() { const all = useSharedSlot('guestbook'); return <main><button onClick={() => broadcast('guestbook', (now) => (now || 0) + 1)}>real_rendered_button</button>{all}</main>; }\n"),
+    ] {
+        fs::create_dir_all(app.join(path).parent().unwrap()).unwrap();
+        fs::write(app.join(path), source).unwrap();
+    }
+    run_ok(cli(home.path(), &app).arg("build"));
+    let member = session_cookie();
+    let (server, base) = start(home.path(), &app).await;
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+    let proxy =
+        dom_render_compiler::runtime::allocate_proxy_id("routes/notes.tsx", "Notes", "click", 0);
+    let stranger = click_handler(&client, &base, "/sign-in", "", proxy).await;
+    let control = click_handler(&client, &base, "/notes", &member, proxy).await;
+    drop(server);
+    assert!(control.is_success(), "member control: {control}");
+    assert_eq!(stranger, StatusCode::UNAUTHORIZED);
 }

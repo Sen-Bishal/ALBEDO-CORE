@@ -530,6 +530,10 @@ mod tests {
             reexports: HashMap::new(),
             star_reexports: Vec::new(),
             namespaces: HashMap::new(),
+            exports: HashMap::new(),
+            namespace_reexports: HashMap::new(),
+            default_value: None,
+            element_owners: Default::default(),
         };
 
         for item in module.body {

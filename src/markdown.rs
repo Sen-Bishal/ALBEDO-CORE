@@ -171,7 +171,8 @@ pub fn is_markdown_page(path: &Path) -> bool {
 }
 
 /// A component's source as the compiler reads it: the file itself; for a
-/// Markdown page, the JSX module it lowers to; for a layout, what is left without
+/// Markdown page, the JSX module it lowers to; for a JSON file, the module that
+/// exports it ([`crate::json_module`]); for a layout, what is left without
 /// its React providers ([`crate::transforms::layout_providers`]).
 ///
 /// A page that cannot be lowered is an `InvalidData` error carrying the
@@ -179,6 +180,9 @@ pub fn is_markdown_page(path: &Path) -> bool {
 /// module refuses a broken page the same way, with no Markdown case of its own.
 pub fn read_module_source(path: &Path) -> std::io::Result<String> {
     let mut source = std::fs::read_to_string(path)?;
+    if crate::json_module::is_json_module(path) {
+        return crate::json_module::lower(path, &source);
+    }
     if !is_markdown_page(path) {
         match crate::transforms::image::lower(path, &source) {
             Ok(Some(lowered)) => source = lowered,

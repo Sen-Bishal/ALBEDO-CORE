@@ -190,7 +190,16 @@ impl CompiledRouter {
             return RouteMatch::NotFound;
         };
 
-        if let Some(target) = entry.methods.get(&method) {
+        // A path that answers GET answers HEAD with the same route: the status and
+        // the headers a visit would get, and no body. A route's own HEAD wins.
+        let answers = match method {
+            HttpMethod::Head => entry
+                .methods
+                .get(&method)
+                .or_else(|| entry.methods.get(&HttpMethod::Get)),
+            _ => entry.methods.get(&method),
+        };
+        if let Some(target) = answers {
             let mut params = BTreeMap::new();
             for (key, value) in matched.params.iter() {
                 let Some(decoded) = decode_route_param(value) else {
@@ -206,7 +215,10 @@ impl CompiledRouter {
             });
         }
 
-        let allowed = entry.methods.keys().copied().collect::<Vec<_>>();
+        let mut allowed = entry.methods.keys().copied().collect::<Vec<_>>();
+        if allowed.contains(&HttpMethod::Get) && !allowed.contains(&HttpMethod::Head) {
+            allowed.push(HttpMethod::Head);
+        }
         RouteMatch::MethodNotAllowed { allowed }
     }
 }
@@ -600,10 +612,39 @@ mod tests {
 
         match router.match_route(HttpMethod::Delete, "/users/42") {
             RouteMatch::MethodNotAllowed { allowed } => {
-                assert_eq!(allowed, vec![HttpMethod::Get]);
+                assert_eq!(allowed, vec![HttpMethod::Get, HttpMethod::Head]);
             }
             other => panic!("unexpected route match: {other:?}"),
         }
+    }
+
+    #[test]
+    fn head_is_answered_by_the_get_route_and_only_by_it() {
+        let router = CompiledRouter::from_route_specs(&[
+            route("page", HttpMethod::Get, "/post/{id}", "page"),
+            route("save", HttpMethod::Post, "/save", "save"),
+            route("both_get", HttpMethod::Get, "/both", "get"),
+            route("both_head", HttpMethod::Head, "/both", "head"),
+        ])
+        .unwrap();
+
+        let RouteMatch::Matched(page) = router.match_route(HttpMethod::Head, "/post/7") else {
+            panic!("a page answers HEAD");
+        };
+        assert_eq!(page.target.handler_id, "page");
+        assert_eq!(page.params.get("id").map(String::as_str), Some("7"));
+
+        let RouteMatch::Matched(own) = router.match_route(HttpMethod::Head, "/both") else {
+            panic!("a route with its own HEAD answers it");
+        };
+        assert_eq!(own.target.handler_id, "head");
+
+        assert_eq!(
+            router.match_route(HttpMethod::Head, "/save"),
+            RouteMatch::MethodNotAllowed {
+                allowed: vec![HttpMethod::Post]
+            }
+        );
     }
 
     #[test]

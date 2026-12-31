@@ -366,7 +366,7 @@ fn the_scaffold_is_refused_by_name_and_nothing_is_written() {
     for expected in [
         "static export refused",
         "/hello: uses action(s) `remember`",
-        "/: needs the server's live lane (islands: `Counter`",
+        "/data: needs the server's live lane",
         "nothing was written",
         "--target binary",
     ] {
@@ -484,4 +484,81 @@ fn a_rendered_endpoint_form_is_refused_without_a_manifest_action_and_keeps_the_l
         before,
         "a refusal discovered by rendering must preserve the previous export"
     );
+}
+
+/// T-0150 · an island keeps its state in the browser, so a page of them is a
+/// file, once the scripts the build made for it are files too. The page must not
+/// say it is live: nothing answers there, and the browser would ask forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_with_islands_exports_with_every_script_it_loads() {
+    let (home, _work, app) = scaffold();
+    make_static(&app);
+    fs::write(
+        app.join("src/components/Counter.tsx"),
+        "import { useState, useEffect } from \"albedo\";\nimport { word } from \"../lib/word\";\nexport default function Counter({ start = 0 }) { const [n, setN] = useState(start); useEffect(() => { document.title = word(n); }, [n]); return <button onClick={() => setN(n + 1)}>{word(n)}</button>; }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(app.join("src/lib")).unwrap();
+    fs::write(
+        app.join("src/lib/word.ts"),
+        "export function word(n: number) { return \"count \" + n; }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/routes/play.tsx"),
+        "import Counter from \"../components/Counter\";\nexport default function Play() { return <main><Counter start={3} /><Counter start={5} /></main>; }\n",
+    )
+    .unwrap();
+
+    run_ok(
+        albedo(home.path(), &app).args(["ship", ".", "--target", "static"]),
+        "albedo ship --target static",
+    );
+    let hosted = static_host(app.join(".albedo").join("static")).await;
+    let (status, body) = get(&format!("{hosted}/play")).await;
+    assert_eq!(status, StatusCode::OK);
+    let html = String::from_utf8(body).expect("utf-8");
+    assert!(
+        html.contains("count 3") && html.contains("count 5"),
+        "{html}"
+    );
+    assert!(html.contains("\"live\":false"), "{html}");
+    assert!(!html.contains("\"live\":true"), "{html}");
+    assert_eq!(split_token(&html).0.as_deref(), Some(""), "{html}");
+
+    let mut islands = 0;
+    for tag in html.split("<script").skip(1) {
+        let Some(url) = tag
+            .split('>')
+            .next()
+            .and_then(|tag| tag.split("src=\"").nth(1))
+            .and_then(|rest| rest.split('"').next())
+        else {
+            continue;
+        };
+        let (status, script) = get(&format!("{hosted}{url}")).await;
+        assert_eq!(status, StatusCode::OK, "{url}");
+        assert!(!script.is_empty(), "{url} is empty");
+        islands += usize::from(url.starts_with("/_albedo/i/"));
+    }
+    assert_eq!(islands, 1, "{html}");
+}
+
+/// An island whose markup depends on who asks is not a file.
+#[test]
+fn an_island_that_reads_the_visitor_is_refused_by_name() {
+    let (home, _work, app) = scaffold();
+    make_static(&app);
+    fs::write(
+        app.join("src/routes/me.tsx"),
+        "import { useState } from \"albedo\";\nexport default function Me({ user }) { const [n, setN] = useState(0); return <main onClick={() => setN(n + 1)}>{n}{user ? user.email : \"nobody\"}</main>; }\n",
+    )
+    .unwrap();
+    let out = run(
+        albedo(home.path(), &app).args(["ship", ".", "--target", "static"]),
+        "albedo ship --target static",
+    );
+    let printed = text(&out);
+    assert!(!out.status.success(), "{printed}");
+    assert!(printed.contains("/me: `Me` is given `user`"), "{printed}");
 }

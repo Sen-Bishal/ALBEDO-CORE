@@ -69,6 +69,28 @@ pub struct ParsedModule {
     pub star_reexports: Vec<String>,
     /// `import * as ns from "./x"`: local name → source.
     pub namespaces: HashMap<String, String>,
+    /// Exported name → the name it has in this module, for everything this
+    /// module exports of its own: `export function X`, `export { a as b }`.
+    /// `default` is here only when it was written as `export { X as default }`.
+    pub exports: HashMap<String, String>,
+    /// `export * as kit from "./kit"`: exported name → source.
+    pub namespace_reexports: HashMap<String, String>,
+    /// `export default <a value>`: a list, an object, a call. A default that is
+    /// a function, or names a binding, is [`Self::default_export`].
+    pub default_value: Option<Expr>,
+    /// Which component each element is written in, for its id.
+    pub element_owners: crate::transforms::stable_ids::ElementOwners,
+}
+
+impl ParsedModule {
+    /// Whether this module says what its default is, in any form. One that does
+    /// has no *implied* default ([`crate::runtime::implied_default`]).
+    fn declares_default(&self) -> bool {
+        self.default_export.is_some()
+            || self.default_value.is_some()
+            || self.reexports.contains_key("default")
+            || self.namespace_reexports.contains_key("default")
+    }
 }
 
 /// Collects the names a module binds outside its function bodies. A name bound
@@ -144,6 +166,7 @@ pub fn parse_module(source: &str, file_path: &Path) -> Result<ParsedModule> {
     // 9.1a · computed here because the walk below consumes `module.body`.
     let component_exports = crate::runtime::implied_default::exported_component_names(&module.body);
     let module_bindings = module_bindings(&module);
+    let element_owners = crate::transforms::stable_ids::ElementOwners::of(&module);
     let mut parsed = ParsedModule {
         imports: HashMap::new(),
         functions: HashMap::new(),
@@ -156,6 +179,10 @@ pub fn parse_module(source: &str, file_path: &Path) -> Result<ParsedModule> {
         reexports: HashMap::new(),
         star_reexports: Vec::new(),
         namespaces: HashMap::new(),
+        exports: HashMap::new(),
+        namespace_reexports: HashMap::new(),
+        default_value: None,
+        element_owners,
     };
     let mut synthetic_index = 0usize;
 
@@ -199,27 +226,39 @@ pub fn parse_module(source: &str, file_path: &Path) -> Result<ParsedModule> {
                     }
                 }
                 ModuleDecl::ExportNamed(named) => {
-                    let Some(src) = named.src.as_ref() else {
-                        continue;
-                    };
-                    let source = src.value.to_string();
+                    let source = named.src.as_ref().map(|src| src.value.to_string());
                     for specifier in &named.specifiers {
-                        if let ExportSpecifier::Named(spec) = specifier {
-                            let Some(local) = module_export_name_to_string(&spec.orig) else {
-                                continue;
-                            };
-                            let exported = spec
-                                .exported
-                                .as_ref()
-                                .and_then(module_export_name_to_string)
-                                .unwrap_or_else(|| local.clone());
-                            parsed.reexports.insert(
-                                exported,
-                                ImportBinding {
-                                    source: source.clone(),
-                                    export_name: local,
-                                },
-                            );
+                        match (specifier, &source) {
+                            (ExportSpecifier::Named(spec), source) => {
+                                let Some(local) = module_export_name_to_string(&spec.orig) else {
+                                    continue;
+                                };
+                                let exported = spec
+                                    .exported
+                                    .as_ref()
+                                    .and_then(module_export_name_to_string)
+                                    .unwrap_or_else(|| local.clone());
+                                match source {
+                                    Some(source) => {
+                                        parsed.reexports.insert(
+                                            exported,
+                                            ImportBinding {
+                                                source: source.clone(),
+                                                export_name: local,
+                                            },
+                                        );
+                                    }
+                                    None => {
+                                        parsed.exports.insert(exported, local);
+                                    }
+                                }
+                            }
+                            (ExportSpecifier::Namespace(spec), Some(source)) => {
+                                if let Some(name) = module_export_name_to_string(&spec.name) {
+                                    parsed.namespace_reexports.insert(name, source.clone());
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -229,11 +268,24 @@ pub fn parse_module(source: &str, file_path: &Path) -> Result<ParsedModule> {
                 ModuleDecl::ExportDecl(export_decl) => match export_decl.decl {
                     Decl::Fn(fn_decl) => {
                         let name = fn_decl.ident.sym.to_string();
+                        parsed.exports.insert(name.clone(), name.clone());
                         parsed
                             .functions
                             .insert(name, function_from_fn_decl(&fn_decl)?);
                     }
+                    Decl::Class(class_decl) => {
+                        let name = class_decl.ident.sym.to_string();
+                        parsed.exports.insert(name.clone(), name);
+                    }
                     Decl::Var(var_decl) => {
+                        // Every name the declaration binds, destructured ones too.
+                        let mut bound = ModuleBindings::default();
+                        for declarator in &var_decl.decls {
+                            declarator.name.visit_with(&mut bound);
+                        }
+                        for name in bound.0 {
+                            parsed.exports.insert(name.clone(), name);
+                        }
                         collect_var_functions(&var_decl, &mut parsed.functions)?;
                         collect_var_constants(&var_decl, &mut parsed.module_constants);
                     }
@@ -281,7 +333,7 @@ pub fn parse_module(source: &str, file_path: &Path) -> Result<ParsedModule> {
                             .insert(name.clone(), function_from_arrow(&arrow)?);
                         parsed.default_export = Some(name);
                     }
-                    _ => {}
+                    value => parsed.default_value = Some(value),
                 },
                 _ => {}
             },
@@ -312,7 +364,21 @@ pub fn parse_module(source: &str, file_path: &Path) -> Result<ParsedModule> {
     // otherwise turn the clear build-time refusal into an obscure
     // "function missing in module" at render time — trading a good error for
     // a bad one further from the cause.
+    // `export { X as default }` names a default like any other.
     if parsed.default_export.is_none() {
+        parsed.default_export = parsed
+            .exports
+            .get("default")
+            .filter(|local| {
+                parsed.functions.contains_key(*local)
+                    || parsed
+                        .module_constants
+                        .iter()
+                        .any(|(name, _)| name == *local)
+            })
+            .cloned();
+    }
+    if !parsed.declares_default() && !parsed.exports.contains_key("default") {
         parsed.default_export =
             crate::runtime::implied_default::implied_default(&parsed.component_exports)
                 .filter(|name| parsed.functions.contains_key(name));

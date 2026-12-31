@@ -629,7 +629,7 @@ pub fn rewrite_shared_slot_topic_args(module: &mut Module) {
     rewrite_topic_args(module, None);
 }
 
-/// [`rewrite_shared_slot_topic_args`] for a React island's bundle: a topic only
+/// [`rewrite_shared_slot_topic_args`] for an island's script: a topic only
 /// a request can name is looked up by what is read ([`TopicSpec::lookup_key`]),
 /// not by the component-local name it is bound to.
 pub fn rewrite_shared_slot_topic_args_by_read(module: &mut Module) {

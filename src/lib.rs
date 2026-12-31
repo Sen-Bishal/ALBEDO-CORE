@@ -68,6 +68,8 @@ pub mod graph;
 pub mod hydration;
 pub mod incremental;
 pub mod ir;
+/// A `.json` file another module imports, lowered to the module that exports it.
+pub mod json_module;
 pub mod manifest;
 /// A `.md` file under `routes/` is a page, lowered to a JSX module at build time.
 pub mod markdown;

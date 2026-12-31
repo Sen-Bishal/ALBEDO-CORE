@@ -354,6 +354,68 @@ fn transpiled_tsx_island_ships_and_hydrates_with_seeded_props() {
     assert_eq!(value["network"], 0);
 }
 
+/// T-0103 · an island with an `h` of its own. JSX used to lower to `h(…)`, so
+/// its tags called the hours; the server drew them and the browser threw.
+#[test]
+fn an_island_with_a_binding_named_h_hydrates() {
+    let source = r"
+import { useState } from 'react';
+function Face({ children, onClick, h }) { return <button onClick={onClick} title={h}>{children}</button>; }
+export default function Clock({ start }: { start: number }) {
+  const [h, setH] = useState(start);
+  const text = `count: ${h}`;
+  return <Face h={h} onClick={() => setH(h + 1)}>{text}</Face>;
+}
+";
+    let island = compile_client_island_module("components/counter", source, 42).expect("compiles");
+    let runtime = Runtime::new().expect("runtime");
+    let context = Context::full(&runtime).expect("context");
+    let summary: String = context.with(|ctx| {
+        ctx.eval::<(), _>(DOM_SHIM).expect("DOM shim");
+        ctx.eval::<(), _>(CLIENT_RUNTIME).expect("client runtime");
+        ctx.eval::<(), _>(island.as_str()).expect("island");
+        ctx.eval::<String, _>(TSX_ISLAND_SCENARIO)
+            .expect("scenario")
+    });
+    let value: serde_json::Value = serde_json::from_str(&summary).expect("JSON");
+    assert_eq!(value["afterHydrate"], "count: 5");
+    assert_eq!(value["afterClick"], "count: 6");
+    assert_eq!(value["sameNode"], true);
+}
+
+/// An island in the file that declares the action its form posts to. The browser
+/// has no `action`, so the script stopped on that line and the island never woke
+/// up — after publishing the action's source, and all it uses, to anyone.
+#[test]
+fn an_island_beside_its_own_action_hydrates_and_sends_none_of_it() {
+    let source = r#"
+import { action, useState } from 'albedo';
+const KEY = "sk-hard-coded";
+export const save = action(async ({ form }) => { await fetch("https://pay.example", { headers: { authorization: KEY } }); });
+export default function Counter({ start }: { start: number }) {
+  const [n, setN] = useState(start);
+  return <button onClick={() => setN(n + 1)}>{`count: ${n}`}</button>;
+}
+"#;
+    let island = compile_client_island_module("components/counter", source, 42).expect("compiles");
+    assert!(
+        !island.contains("sk-hard") && !island.contains("pay.example"),
+        "{island}"
+    );
+    let runtime = Runtime::new().expect("runtime");
+    let context = Context::full(&runtime).expect("context");
+    let summary: String = context.with(|ctx| {
+        ctx.eval::<(), _>(DOM_SHIM).expect("DOM shim");
+        ctx.eval::<(), _>(CLIENT_RUNTIME).expect("client runtime");
+        ctx.eval::<(), _>(island.as_str()).expect("island");
+        ctx.eval::<String, _>(TSX_ISLAND_SCENARIO)
+            .expect("scenario")
+    });
+    let value: serde_json::Value = serde_json::from_str(&summary).expect("JSON");
+    assert_eq!(value["afterHydrate"], "count: 5");
+    assert_eq!(value["afterClick"], "count: 6");
+}
+
 // B (Gate 2) — the rest of the React hook family runs client-side under the same
 // fiber/hook-slot discipline as `useState`/`useEffect`:
 //   • `useRef`   — a stable mutable cell that survives re-renders (proven by a

@@ -8,6 +8,7 @@
 
 use crate::ir::opcode::{Instruction, ProxyId, SlotId, StableId};
 use crate::runtime::compiled::{allocate_proxy_id, CompiledComponent, CompiledProject};
+use crate::runtime::quickjs_engine::{entry_for_component, split_entry};
 use crate::runtime::slot_store::SessionSlotView;
 use crate::transforms::events::HandlerBody;
 // Aliased on import: the local `form_action_name` binding below holds the
@@ -24,6 +25,7 @@ use serde_json::{Map, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use swc_common::Spanned;
 use walkdir::WalkDir;
 
 use crate::runtime::eval::component::{
@@ -36,13 +38,16 @@ use crate::runtime::eval::component::{
 use crate::runtime::form_controls::{content_with_value, take_value, value_is_content};
 
 thread_local! {
-    /// How many elements each file has drawn in this render. Reset by
+    /// How many elements each component has drawn in this render. Reset by
     /// `render_entry` at the top of every render call so element ids are
     /// deterministic per render and independent across concurrent renders on
-    /// different threads. Per file, so a component gets the same ids rendered by
-    /// itself, as the build does, and inside its page, as a request does.
+    /// different threads. Per component ([`ElementOwners`]), so one gets the same
+    /// ids rendered by itself, as the build does, and inside its page, as a
+    /// request does.
     ///
-    /// Combined with `module_spec` it produces the FNV-1a-32 input that
+    /// [`ElementOwners`]: crate::transforms::stable_ids::ElementOwners
+    ///
+    /// Combined with the component's key it produces the FNV-1a-32 input that
     /// becomes `data-albedo-id` on every shell element bakabox should be
     /// able to address. Phase K's compiler can replace this with a
     /// content-hash strategy when HMR stability matters.
@@ -83,10 +88,10 @@ pub const ALBEDO_ID_ATTR: &str = "data-albedo-id";
 /// Albedo's internal markers).
 pub const LAYOUT_CHILDREN_SENTINEL: &str = "<!--__ALBEDO_LAYOUT_CHILDREN__-->";
 
-fn next_element_stable_id(module_spec: &str) -> u32 {
+fn next_element_stable_id(key: &str) -> u32 {
     RENDER_ELEMENT_COUNTERS.with_borrow_mut(|counters| {
-        let next = counters.entry(module_spec.to_string()).or_default();
-        let key = format!("{module_spec}#{next}");
+        let next = counters.entry(key.to_string()).or_default();
+        let key = format!("{key}#{next}");
         *next = next.wrapping_add(1);
         fnv1a_32(key.as_bytes())
     })
@@ -126,6 +131,12 @@ fn id_slug(entry: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// What every `useId` id of a render of `entry` starts with.
+#[must_use]
+pub fn use_id_prefix(entry: &str) -> String {
+    format!("albedo-{}-", id_slug(entry))
 }
 
 fn begin_id_scope(entry: &str) {
@@ -364,6 +375,40 @@ thread_local! {
     /// [`take_island_props`]).
     static ISLAND_PROPS_OUT: RefCell<std::collections::HashMap<String, Value>> =
         RefCell::new(std::collections::HashMap::new());
+}
+
+/// What stands between a deferred component's tags.
+enum IslandChildren {
+    None,
+    /// Text, or one plain value: a prop like any other.
+    Data(Value),
+    /// Elements, rendered here because they belong to this page.
+    Markup(String),
+}
+
+impl IslandChildren {
+    fn of(children: &[Value]) -> Self {
+        fn has_markup(value: &Value) -> bool {
+            as_rendered_html(value).is_some()
+                || matches!(value, Value::Array(items) if items.iter().any(has_markup))
+        }
+        let is_text = |value: &Value| matches!(value, Value::String(_) | Value::Number(_));
+        match children {
+            [] => Self::None,
+            [one] if !has_markup(one) => Self::Data(one.clone()),
+            // `{count} items` is two children and one run of text.
+            many if many.iter().all(is_text) => {
+                Self::Data(Value::String(many.iter().map(value_to_string).collect()))
+            }
+            many => {
+                let mut html = String::new();
+                for child in many {
+                    push_expression_child(child, &mut html);
+                }
+                Self::Markup(html)
+            }
+        }
+    }
 }
 
 /// Record the props a parent passed to a skipped Tier-C island.
@@ -1305,6 +1350,75 @@ impl Drop for ConstantsInProgressGuard {
             stack.borrow_mut().pop();
         });
     }
+}
+
+/// What an exported name is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Exported {
+    /// A module, and the name the binding has there. The name is `default` for a
+    /// default export that is a value and has no name of its own.
+    Binding(String, String),
+    /// A module's namespace object: `export * as kit from "./kit"`.
+    Namespace(String),
+    /// Not exported.
+    Missing,
+    /// Two `export *` sources bind it differently, which exports nothing.
+    Ambiguous,
+}
+
+/// `ui.kit.Card` of `<ui.kit.Card />`.
+fn member_tag(member: &swc_ecma_ast::JSXMemberExpr) -> String {
+    use swc_ecma_ast::JSXObject;
+    let object = match &member.obj {
+        JSXObject::Ident(ident) => ident.sym.to_string(),
+        JSXObject::JSXMemberExpr(inner) => member_tag(inner),
+    };
+    format!("{object}.{}", member.prop.sym)
+}
+
+/// The `.json` files `modules` import, by module path.
+///
+/// # Errors
+/// When one is outside the app's source folder, where no module can be.
+fn json_imports(
+    modules: &HashMap<String, ParsedModule>,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut importers: Vec<(&String, &ParsedModule)> = modules.iter().collect();
+    importers.sort_by_key(|(spec, _)| *spec);
+    for (importer, module) in importers {
+        let sources = module
+            .imports
+            .values()
+            .chain(module.reexports.values())
+            .map(|binding| &binding.source)
+            .chain(module.namespaces.values())
+            .chain(module.namespace_reexports.values())
+            .chain(&module.star_reexports);
+        for source in sources.filter(|source| crate::json_module::is_json_import(source)) {
+            let mut depth = Path::new(importer).components().count() as i64 - 1;
+            for part in Path::new(source).components() {
+                depth += match part {
+                    std::path::Component::ParentDir => -1,
+                    std::path::Component::Normal(_) => 1,
+                    _ => 0,
+                };
+                if depth < 0 {
+                    return Err(anyhow!(
+                        "'{importer}' imports '{source}', which is outside the app's source \
+                         folder; move the file in, or import a copy"
+                    ));
+                }
+            }
+            let folder = Path::new(importer)
+                .parent()
+                .unwrap_or_else(|| Path::new(""));
+            found
+                .entry(normalize_specifier(folder.join(source)))
+                .or_insert_with(|| importer.clone());
+        }
+    }
+    Ok(found)
 }
 
 fn unrenderable(error: &anyhow::Error) -> Value {
@@ -2340,6 +2454,15 @@ pub struct PatchReport {
     pub deleted_specifiers: Vec<String>,
 }
 
+fn read_json_import(path: &Path, specifier: &str, importer: &str) -> Result<String> {
+    crate::markdown::read_module_source(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => {
+            anyhow!("'{importer}' imports '{specifier}', and there is no such file")
+        }
+        _ => anyhow!("{err} (imported by '{importer}')"),
+    })
+}
+
 impl ComponentProject {
     pub fn load_from_dir(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
@@ -2391,6 +2514,17 @@ impl ComponentProject {
             return Err(anyhow!("no components found under '{}'", root.display()));
         }
 
+        // A `.json` file is a module where one imports it, and data otherwise.
+        for (specifier, importer) in json_imports(&modules)? {
+            let path = root.join(&specifier);
+            let source = read_json_import(&path, &specifier, &importer)?;
+            modules.insert(specifier.clone(), parse_module_impl(&source, &path)?);
+            source_hashes.insert(specifier.clone(), fnv1a_hash(source.as_bytes()));
+            specifier_to_id.insert(specifier.clone(), ComponentId::new(next_id));
+            next_id += 1;
+            sources.insert(specifier, source);
+        }
+
         Ok(Self {
             root,
             modules,
@@ -2410,46 +2544,172 @@ impl ComponentProject {
         importer: &str,
         import: &crate::runtime::eval::ImportBinding,
     ) -> Option<(String, String)> {
-        let mut seen = std::collections::HashSet::new();
-        self.exported_function_from(importer, import, &mut seen)
+        match self.follow_import(importer, import, &mut HashMap::new()) {
+            Exported::Binding(file, local)
+                if self
+                    .modules
+                    .get(&file)
+                    .is_some_and(|module| module.functions.contains_key(&local)) =>
+            {
+                Some((file, local))
+            }
+            _ => None,
+        }
     }
 
-    /// [`Self::exported_function`], remembering the `(module, name)` pairs it has
-    /// been through, so a barrel cycle ends instead of going round.
-    fn exported_function_from(
+    /// What `name` of the project module `file` is bound to, by the rules ES
+    /// modules have: what the file exports itself, then what its `export *`
+    /// sources do, where two that disagree export nothing.
+    ///
+    /// The component graph decides which page gates a handler by the same rules
+    /// (`scanner::resolve_export`). They have to agree: a component drawn by a
+    /// page the graph does not connect to it is a handler nobody gates.
+    fn resolve_exported(
+        &self,
+        file: &str,
+        name: &str,
+        memo: &mut HashMap<(String, String), Option<Exported>>,
+    ) -> Exported {
+        let key = (file.to_string(), name.to_string());
+        match memo.get(&key) {
+            Some(Some(done)) => return done.clone(),
+            // An export cycle ends here.
+            Some(None) => return Exported::Missing,
+            None => {}
+        }
+        memo.insert(key.clone(), None);
+        let found = self.resolve_exported_uncached(file, name, memo);
+        memo.insert(key, Some(found.clone()));
+        found
+    }
+
+    fn resolve_exported_uncached(
+        &self,
+        file: &str,
+        name: &str,
+        memo: &mut HashMap<(String, String), Option<Exported>>,
+    ) -> Exported {
+        let Some(module) = self.modules.get(file) else {
+            return Exported::Missing;
+        };
+        let here = |local: &str| Exported::Binding(file.to_string(), local.to_string());
+        if name == "default" {
+            if module.default_value.is_some() {
+                return here("default");
+            }
+            if let Some(local) = &module.default_export {
+                return self.resolve_local_export(file, module, local, memo);
+            }
+        } else if crate::json_module::is_json_module(file) {
+            return here(name);
+        }
+        if let Some(local) = module.exports.get(name) {
+            return self.resolve_local_export(file, module, local, memo);
+        }
+        if let Some(next) = module.reexports.get(name) {
+            return self.follow_import(file, next, memo);
+        }
+        if let Some(source) = module.namespace_reexports.get(name) {
+            return self
+                .resolve_import(file, source)
+                .map_or(Exported::Missing, Exported::Namespace);
+        }
+        if name == "default" {
+            // `export *` never carries a default.
+            return Exported::Missing;
+        }
+        let mut found = Exported::Missing;
+        for source in &module.star_reexports {
+            let Some(next) = self.resolve_import(file, source) else {
+                continue;
+            };
+            // JSON exports a default, and `export *` never carries that.
+            if crate::json_module::is_json_module(&next) {
+                continue;
+            }
+            match self.resolve_exported(&next, name, memo) {
+                Exported::Missing => {}
+                Exported::Ambiguous => return Exported::Ambiguous,
+                hit if found == Exported::Missing => found = hit,
+                hit if hit == found => {}
+                _ => return Exported::Ambiguous,
+            }
+        }
+        found
+    }
+
+    /// What a module's own name is bound to: something it declares, or an import
+    /// it hands on (`import X from "./x"; export { X }`).
+    fn resolve_local_export(
+        &self,
+        file: &str,
+        module: &ParsedModule,
+        local: &str,
+        memo: &mut HashMap<(String, String), Option<Exported>>,
+    ) -> Exported {
+        if !module.functions.contains_key(local) {
+            if let Some(next) = module.imports.get(local) {
+                return self.follow_import(file, next, memo);
+            }
+            if let Some(source) = module.namespaces.get(local) {
+                return self
+                    .resolve_import(file, source)
+                    .map_or(Exported::Missing, Exported::Namespace);
+            }
+        }
+        Exported::Binding(file.to_string(), local.to_string())
+    }
+
+    fn follow_import(
         &self,
         from: &str,
         import: &crate::runtime::eval::ImportBinding,
-        seen: &mut std::collections::HashSet<(String, String)>,
-    ) -> Option<(String, String)> {
-        let target = self.resolve_import(from, &import.source)?;
-        let module = self.modules.get(&target)?;
-        let name = if import.export_name == "default" {
-            module.default_export.clone()?
+        memo: &mut HashMap<(String, String), Option<Exported>>,
+    ) -> Exported {
+        match self.resolve_import(from, &import.source) {
+            Some(file) => self.resolve_exported(&file, &import.export_name, memo),
+            None => Exported::Missing,
+        }
+    }
+
+    /// What a name written in `module_spec` reaches through its imports: `Card`,
+    /// or `ui.Card` and `ui.kit.Card` through a namespace. `None` when its first
+    /// part is not an import of a project module.
+    fn resolve_imported(&self, module_spec: &str, path: &str) -> Option<Exported> {
+        let module = self.modules.get(module_spec)?;
+        let mut memo = HashMap::new();
+        let mut parts = path.split('.');
+        let first = parts.next()?;
+        let mut found = if let Some(source) = module.namespaces.get(first) {
+            Exported::Namespace(self.resolve_import(module_spec, source)?)
         } else {
-            import.export_name.clone()
+            let import = module.imports.get(first)?;
+            let file = self.resolve_import(module_spec, &import.source)?;
+            self.resolve_exported(&file, &import.export_name, &mut memo)
         };
-        if !seen.insert((target.clone(), name.clone())) {
-            return None;
-        }
-        if module.functions.contains_key(&name) {
-            return Some((target, name));
-        }
-        // Imported, then exported; or re-exported directly; or under `export *`.
-        let named = module
-            .imports
-            .get(&name)
-            .or_else(|| module.reexports.get(&name));
-        if let Some(next) = named {
-            return self.exported_function_from(&target, next, seen);
-        }
-        module.star_reexports.iter().find_map(|source| {
-            let next = crate::runtime::eval::ImportBinding {
-                source: source.clone(),
-                export_name: name.clone(),
+        for part in parts {
+            let Exported::Namespace(file) = found else {
+                return None;
             };
-            self.exported_function_from(&target, &next, seen)
-        })
+            found = self.resolve_exported(&file, part, &mut memo);
+        }
+        Some(found)
+    }
+
+    /// The file and name of the action `name` stands for in `module_spec`, its
+    /// own or imported.
+    pub(crate) fn action_named(&self, module_spec: &str, name: &str) -> Option<(String, String)> {
+        let (file, local) = match self.resolve_imported(module_spec, name) {
+            Some(Exported::Binding(file, local)) => (file, local),
+            Some(_) => return None,
+            None => (module_spec.to_string(), name.to_string()),
+        };
+        self.modules
+            .get(&file)?
+            .action_declarations
+            .iter()
+            .any(|declared| declared.name == local)
+            .then_some((file, local))
     }
 
     /// The source a namespace imported into `importer` as `local` comes from.
@@ -2472,15 +2732,42 @@ impl ComponentProject {
         self.resolve_import(current_module, source)
     }
 
-    /// Resolve a render `entry` to its `(module_spec, default_export_fn)`.
+    /// Resolve a render `entry` to its `(module_spec, component_fn)`.
     /// Mirrors the resolution [`Self::render_entry`] does internally, exposed
     /// for the A1 host-object render bridge which needs the concrete module
     /// specifier (to load the source into the engine) and the default-export
     /// component name (to look up its compiled hook metadata).
     pub fn resolve_entry_component(&self, entry: &str) -> Option<(String, String)> {
         let module_spec = self.resolve_entry(entry)?;
-        let function_name = self.modules.get(&module_spec)?.default_export.clone()?;
+        let module = self.modules.get(&module_spec)?;
+        let function_name = match split_entry(entry).1 {
+            Some(name) => module
+                .functions
+                .contains_key(name)
+                .then(|| name.to_string())?,
+            None => module.default_export.clone()?,
+        };
         Some((module_spec, function_name))
+    }
+
+    /// The entry that renders `component` of `entry`'s module: the entry as it is
+    /// when the component is the module's default, and one that names it when it
+    /// is another. A name the module does not declare is its default, under the
+    /// name of its file.
+    #[must_use]
+    pub fn entry_for(&self, entry: &str, component: &str) -> String {
+        let named = self
+            .resolve_entry(entry)
+            .and_then(|module| self.modules.get(&module))
+            .is_some_and(|module| {
+                module.functions.contains_key(component)
+                    && module.default_export.as_deref() != Some(component)
+            });
+        if named {
+            entry_for_component(entry, component)
+        } else {
+            entry.to_string()
+        }
     }
 
     pub fn patch(
@@ -2550,6 +2837,30 @@ impl ComponentProject {
             report.reparsed += 1;
         }
 
+        // An edit can be the first to import a `.json` file.
+        for (specifier, importer) in json_imports(&self.modules)? {
+            if self.modules.contains_key(&specifier) && !staged_deletions.contains(&specifier) {
+                continue;
+            }
+            let path = self.root.join(&specifier);
+            let source = read_json_import(&path, &specifier, &importer)?;
+            staged_deletions.remove(&specifier);
+            self.modules
+                .insert(specifier.clone(), parse_module_impl(&source, &path)?);
+            self.source_hashes
+                .insert(specifier.clone(), fnv1a_hash(source.as_bytes()));
+            self.sources.insert(specifier.clone(), source);
+            let component_id = ComponentId::new(self.next_id);
+            let component_id = *self
+                .specifier_to_id
+                .entry(specifier.clone())
+                .or_insert(component_id);
+            self.next_id += 1;
+            report.reparsed_ids.push(component_id);
+            report.reparsed_specifiers.push(specifier);
+            report.reparsed += 1;
+        }
+
         for specifier in staged_deletions {
             let component_id = self.specifier_to_id.get(&specifier).copied();
             let removed_module = self.modules.remove(&specifier).is_some();
@@ -2584,11 +2895,14 @@ impl ComponentProject {
         // `data-albedo-id` attributes the renderer stamps are stable per
         // render and don't leak across concurrent requests.
         reset_element_counter();
-        let entry = self
+        let module = self
             .resolve_entry(entry)
             .ok_or_else(|| anyhow!("entry '{}' not found in '{}'", entry, self.root.display()))?;
-        begin_id_scope(&entry);
-        self.render_export(&entry, "default", props)
+        begin_id_scope(&match split_entry(entry).1 {
+            Some(name) => entry_for_component(&module, name),
+            None => module.clone(),
+        });
+        self.render_named(&module, entry, props)
     }
 
     /// Exposes the parsed-module table so [`CompiledProject`] can run
@@ -2623,10 +2937,13 @@ impl ComponentProject {
         reset_element_counter();
         reset_derived_bindings();
         reset_conditional_bindings();
-        let entry = self
+        let module = self
             .resolve_entry(entry)
             .ok_or_else(|| anyhow!("entry '{}' not found in '{}'", entry, self.root.display()))?;
-        begin_id_scope(&entry);
+        begin_id_scope(&match split_entry(entry).1 {
+            Some(name) => entry_for_component(&module, name),
+            None => module.clone(),
+        });
 
         // Set up the Phase-K thread-local state. RAII guard restores
         // the previous (None) state even on panic so concurrent
@@ -2640,7 +2957,7 @@ impl ComponentProject {
         // resolve `styles.foo` to the scoped class name.
         let _css_modules_guard = install_phase_k_css_modules(compiled.css_modules());
 
-        let html = self.render_export(&entry, "default", props)?;
+        let html = self.render_named(&module, entry, props)?;
         let opcodes = drain_phase_k_opcodes();
         Ok((html, opcodes))
     }
@@ -2665,10 +2982,13 @@ impl ComponentProject {
         reset_element_counter();
         reset_derived_bindings();
         reset_conditional_bindings();
-        let entry = self
+        let module = self
             .resolve_entry(entry)
             .ok_or_else(|| anyhow!("entry '{}' not found in '{}'", entry, self.root.display()))?;
-        begin_id_scope(&entry);
+        begin_id_scope(&match split_entry(entry).1 {
+            Some(name) => entry_for_component(&module, name),
+            None => module.clone(),
+        });
 
         let _slot_guard = PhaseKGuard::install(slots.clone());
         let _project_guard = install_phase_k_project(compiled);
@@ -2679,7 +2999,7 @@ impl ComponentProject {
         // are stacked on the same Phase K thread-local lifecycle.
         let _css_modules_guard = install_phase_k_css_modules(compiled.css_modules());
 
-        let html = self.render_export(&entry, "default", props)?;
+        let html = self.render_named(&module, entry, props)?;
         let opcodes = drain_phase_k_opcodes();
         Ok((html, opcodes))
     }
@@ -2826,8 +3146,9 @@ impl ComponentProject {
         result
     }
 
+    /// The module an entry renders from, whichever component of it.
     pub(crate) fn resolve_entry(&self, entry: &str) -> Option<String> {
-        let entry = normalize_slashes(entry);
+        let entry = normalize_slashes(split_entry(entry).0);
         if self.modules.contains_key(&entry) {
             return Some(entry);
         }
@@ -2852,10 +3173,12 @@ impl ComponentProject {
         if path_is_in_node_modules(relative_path) {
             return None;
         }
-        if !is_component_module(relative_path) {
-            return None;
-        }
-        Some((normalize_specifier(relative_path), absolute_path))
+        let specifier = normalize_specifier(relative_path);
+        // A `.json` file counts once a module has imported it.
+        let is_module = is_component_module(relative_path)
+            || (crate::json_module::is_json_module(relative_path)
+                && self.modules.contains_key(&specifier));
+        is_module.then_some((specifier, absolute_path))
     }
 
     /// Stage 3 · evaluate module-level constants in source order and
@@ -2920,6 +3243,23 @@ impl ComponentProject {
                 }
             });
             env.insert(name, value);
+        }
+    }
+
+    /// The id of the next element written at `at` in a module.
+    fn element_id(&self, module_spec: &str, at: swc_common::BytePos) -> u32 {
+        match self.modules.get(module_spec) {
+            Some(module) => next_element_stable_id(&module.element_owners.key(module_spec, at)),
+            None => next_element_stable_id(module_spec),
+        }
+    }
+
+    /// Render the component an entry names: its module's default, or the one
+    /// after the mark ([`crate::runtime::quickjs_engine::entry_for_component`]).
+    fn render_named(&self, module: &str, entry: &str, props: &Value) -> Result<String> {
+        match split_entry(entry).1 {
+            Some(name) => self.render_local(module, name, props),
+            None => self.render_export(module, "default", props),
         }
     }
 
@@ -3262,6 +3602,16 @@ impl ComponentProject {
                     if let Some(scoped) = registry.scoped_class_for(module_spec, &binding, &prop) {
                         return Ok(Value::String(scoped.to_string()));
                     }
+                }
+            }
+        }
+
+        // `copy.title`, through `import * as copy`.
+        if let (Expr::Ident(object), MemberProp::Ident(prop)) = (&*member.obj, &member.prop) {
+            let path = format!("{}.{}", object.sym, prop.sym);
+            if self.is_namespace(module_spec, &path, env) {
+                if let Some(value) = self.resolve_imported_value(module_spec, &path) {
+                    return check_renderable(&path, value);
                 }
             }
         }
@@ -3816,6 +4166,25 @@ impl ComponentProject {
                         }
                     }
 
+                    // `format.price(row)`, through `import * as format`. Static
+                    // renders only, as for a bare call (below).
+                    if let Expr::Ident(object) = &*member.obj {
+                        let path = format!("{}.{method}", object.sym);
+                        if !phase_k_enabled() && self.is_namespace(module_spec, &path, env) {
+                            if let Some((target, local)) = self.resolve_callable(module_spec, &path)
+                            {
+                                let args = self.eval_args(module_spec, &call.args, env)?;
+                                return self.call_module_function(
+                                    module_spec,
+                                    &path,
+                                    &target,
+                                    &local,
+                                    args,
+                                );
+                            }
+                        }
+                    }
+
                     // Instance-method dispatch.
                     let obj_val = self.eval_expr(module_spec, &member.obj, env)?;
                     if let Some(value) =
@@ -4029,21 +4398,17 @@ impl ComponentProject {
         if module.functions.contains_key(name) {
             return Some((module_spec.to_string(), name.to_string()));
         }
-        let binding = module.imports.get(name)?;
-        if !binding.source.starts_with('.') {
-            return None;
+        match self.resolve_imported(module_spec, name)? {
+            Exported::Binding(target, local)
+                if self
+                    .modules
+                    .get(&target)
+                    .is_some_and(|module| module.functions.contains_key(&local)) =>
+            {
+                Some((target, local))
+            }
+            _ => None,
         }
-        let target = self.resolve_import(module_spec, &binding.source)?;
-        let target_module = self.modules.get(&target)?;
-        let local = if binding.export_name == "default" {
-            target_module.default_export.clone()?
-        } else {
-            binding.export_name.clone()
-        };
-        target_module
-            .functions
-            .contains_key(&local)
-            .then_some((target, local))
     }
 
     /// Call a module-level function for its value: its parameters bound
@@ -5497,7 +5862,11 @@ impl ComponentProject {
                     } else {
                         Value::Null
                     };
-                    return Ok(Some(value_to_string(&value)));
+                    // What a component returns is drawn as a child is: text is
+                    // text, whatever is in it, and `null` or `false` is nothing.
+                    let mut html = String::new();
+                    push_expression_child(&value, &mut html);
+                    return Ok(Some(html));
                 }
                 Stmt::Decl(Decl::Var(var)) => {
                     self.eval_var_decl_into_env(module_spec, var, env);
@@ -5710,6 +6079,12 @@ impl ComponentProject {
 
         let original_tag = match &element.opening.name {
             JSXElementName::Ident(ident) => ident.sym.to_string(),
+            // `<ui.Card />`, through `import * as ui`.
+            JSXElementName::JSXMemberExpr(member)
+                if self.is_namespace(module_spec, &member_tag(member), env) =>
+            {
+                member_tag(member)
+            }
             _ => return Err(anyhow!("unsupported JSX tag in module '{module_spec}'")),
         };
 
@@ -5742,7 +6117,7 @@ impl ComponentProject {
             (original_tag, false)
         };
 
-        if is_component_tag(&tag) {
+        if is_component_tag(&tag) || tag.contains('.') {
             // Build-time tier split: a Tier-C child is a standalone hydration
             // island, not part of its Tier-A parent's static HTML. When the
             // manifest builder has installed the island set, emit nothing here
@@ -5769,33 +6144,76 @@ impl ComponentProject {
                 // has always rendered here (from nothing), and the worst this
                 // may do is leave it rendering from nothing. `?` would convert
                 // a working page into a failed render.
-                if let Ok(attrs) = self.read_attrs(module_spec, &element.opening.attrs, env) {
-                    let mut props = Map::new();
-                    for (name, value) in attrs {
-                        // Handlers are not data and do not survive the trip: a
-                        // closure cannot be serialised into a payload, and the
-                        // island's own `onClick`s are compiled into its bundle.
-                        // A handler, not a NAME starting with "on" — `only` and
-                        // `onboarding` are data (see `is_event_handler_prop`).
-                        if !crate::parser::is_event_handler_prop(&name) {
-                            // Serialised into the page for the island to boot
-                            // from, so the internal markup marker is unwrapped
-                            // to the plain string it stands for.
-                            props.insert(name, unwrap_html_markers(&value));
+                let given = self
+                    .read_attrs(module_spec, &element.opening.attrs, env)
+                    .ok();
+                let placeholder_id = island_placeholder_for(&island_key);
+                let tier = placeholder_id.as_deref().map_or('c', placeholder_tier);
+                let mut props = Map::new();
+                // Markup handed to a server component: `children`, or an element
+                // in a prop. It is this page's output, not data, so it travels
+                // apart from the props (see `TierBNode::passed_markup`).
+                let mut markup = Map::new();
+                for (name, value) in given.iter().flatten() {
+                    // Handlers are not data and do not survive the trip: a
+                    // closure cannot be serialised into a payload, and the
+                    // island's own `onClick`s are compiled into its bundle.
+                    // A handler, not a NAME starting with "on" — `only` and
+                    // `onboarding` are data (see `is_event_handler_prop`).
+                    // `key` and `ref` are not props of the component, as in React.
+                    if crate::parser::is_event_handler_prop(name)
+                        || matches!(name.as_str(), "key" | "ref")
+                    {
+                        continue;
+                    }
+                    match as_rendered_html(value) {
+                        Some(html) if tier == 'b' => {
+                            markup.insert(name.clone(), Value::String(html.to_string()));
+                        }
+                        // Serialised into the page for the island to boot
+                        // from, so the internal markup marker is unwrapped
+                        // to the plain string it stands for.
+                        _ => {
+                            props.insert(name.clone(), unwrap_html_markers(value));
                         }
                     }
-                    push_island_props(&island_key, Value::Object(props));
+                }
+                let children = self
+                    .read_children_as_values(module_spec, &element.children, env)
+                    .unwrap_or_default();
+                match IslandChildren::of(&children) {
+                    IslandChildren::None => {}
+                    IslandChildren::Data(value) => {
+                        props.insert("children".to_string(), value);
+                    }
+                    IslandChildren::Markup(html) if tier == 'b' => {
+                        markup.insert("children".to_string(), Value::String(html));
+                    }
+                    IslandChildren::Markup(_) => {}
+                }
+                let props = Value::Object(props);
+                if given.is_some() {
+                    push_island_props(&island_key, props.clone());
                 }
 
-                if let Some(placeholder_id) = island_placeholder_for(&island_key) {
-                    // Emit RAW (no escaping): the serve path string-replaces this
-                    // exact div, and placeholder ids are always
-                    // `__<tier>_<slug>_<id>` (no markup-significant chars), so
-                    // escaping would only risk a mismatch.
-                    let tier = placeholder_tier(&placeholder_id);
-                    return Ok(format!(
-                        "<div id=\"{placeholder_id}\" data-albedo-tier=\"{tier}\"></div>"
-                    ));
+                if let Some(placeholder_id) = placeholder_id {
+                    // Emit the id RAW (no escaping): the serve path
+                    // string-replaces this exact div, and placeholder ids are
+                    // always `__<tier>_<slug>_<id>` (no markup-significant
+                    // chars), so escaping would only risk a mismatch.
+                    //
+                    // What this use of the component was given rides on it, or a
+                    // second use on the page is drawn as the first. The builder
+                    // reads it off and names each use apart (`manifest::uses`).
+                    let carried = match tier {
+                        'b' => serde_json::json!({ "props": props, "markup": markup }),
+                        _ => props,
+                    };
+                    return Ok(if given.is_some() {
+                        crate::manifest::holes::hole_html_with(&placeholder_id, tier, &carried)
+                    } else {
+                        crate::manifest::holes::hole_html(&placeholder_id, tier)
+                    });
                 }
                 return Ok(String::new());
             }
@@ -5901,7 +6319,7 @@ impl ComponentProject {
         {
             existing
         } else {
-            let id = next_element_stable_id(module_spec);
+            let id = self.element_id(module_spec, element.span.lo);
             attrs.push((ALBEDO_ID_ATTR.to_string(), Value::String(id.to_string())));
             id
         };
@@ -6099,7 +6517,7 @@ impl ComponentProject {
     /// parent — where `useSharedSlot` cannot run, so the whole page failed its
     /// static render. The bare tag remains the answer only for a tag no import
     /// resolves.
-    fn island_key(&self, module_spec: &str, tag: &str) -> String {
+    pub(crate) fn island_key(&self, module_spec: &str, tag: &str) -> String {
         let target = self.component_target(module_spec, tag);
         let resolved = (|| {
             let table = installed_island_identities()?;
@@ -6124,20 +6542,34 @@ impl ComponentProject {
             .unwrap_or_else(|| tag.to_string())
     }
 
+    /// Whether the first part of a dotted name is a namespace import nothing in
+    /// scope hides.
+    fn is_namespace(&self, module_spec: &str, path: &str, env: &HashMap<String, Value>) -> bool {
+        let Some((first, _)) = path.split_once('.') else {
+            return false;
+        };
+        !env.contains_key(first)
+            && self.modules.get(module_spec).is_some_and(|module| {
+                module.namespaces.contains_key(first)
+                    || (module.imports.contains_key(first)
+                        && matches!(
+                            self.resolve_imported(module_spec, first),
+                            Some(Exported::Namespace(_))
+                        ))
+            })
+    }
+
     /// `(module spec, function name)` a component tag renders, or `None` when
     /// the import doesn't resolve.
     fn component_target(&self, module_spec: &str, tag: &str) -> Option<(String, String)> {
         let module = self.modules.get(module_spec)?;
-        let Some(binding) = module.imports.get(tag) else {
+        if !tag.contains('.') && !module.imports.contains_key(tag) {
             return Some((module_spec.to_string(), tag.to_string()));
-        };
-        let target = self.resolve_import(module_spec, &binding.source)?;
-        let local = if binding.export_name == "default" {
-            self.modules.get(&target)?.default_export.clone()?
-        } else {
-            binding.export_name.clone()
-        };
-        Some((target, local))
+        }
+        match self.resolve_imported(module_spec, tag)? {
+            Exported::Binding(target, local) => Some((target, local)),
+            _ => None,
+        }
     }
 
     fn render_component_ref(
@@ -6151,23 +6583,32 @@ impl ComponentProject {
             .get(module_spec)
             .ok_or_else(|| anyhow!("module '{module_spec}' not loaded"))?;
 
-        if let Some(import_binding) = module.imports.get(component) {
-            if import_binding.source == "react" {
+        let first = component.split('.').next().unwrap_or(component);
+        let (source, export_name) = if let Some(import) = module.imports.get(first) {
+            if import.source == "react" {
                 return Ok(String::new());
             }
-            let target = self
-                .resolve_import(module_spec, &import_binding.source)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "could not resolve import '{}' from '{}'",
-                        import_binding.source,
-                        module_spec
-                    )
-                })?;
-            return self.render_export(&target, &import_binding.export_name, props);
+            (&import.source, import.export_name.as_str())
+        } else if let Some(source) = module.namespaces.get(first) {
+            (source, component)
+        } else {
+            return self.render_local(module_spec, component, props);
+        };
+        let target = self
+            .resolve_import(module_spec, source)
+            .ok_or_else(|| anyhow!("could not resolve import '{source}' from '{module_spec}'"))?;
+        match self.component_target(module_spec, component) {
+            Some((_, local)) if local == "default" => Err(anyhow!(
+                "the default export of '{target}' is not a component"
+            )),
+            Some((file, local)) => self.render_local(&file, &local, props),
+            None if export_name == "default" => {
+                Err(anyhow!("module '{target}' has no default export"))
+            }
+            None => Err(anyhow!(
+                "'{target}' does not export `{export_name}`, which '{module_spec}' imports"
+            )),
         }
-
-        self.render_local(module_spec, component, props)
     }
 
     /// `style={{ … }}` lowered to CSS text **in source order**.
@@ -6382,7 +6823,7 @@ impl ComponentProject {
 
         // A `display:contents` wrapper carries the stable id without adding a
         // layout box, so toggling its innerHTML preserves the surrounding flow.
-        let wrapper_id = next_element_stable_id(module_spec);
+        let wrapper_id = self.element_id(module_spec, true_branch.span().lo);
         let active_html = if active_truthy {
             &html_true
         } else {
@@ -6484,7 +6925,7 @@ impl ComponentProject {
         let Some((resolved_array, deps)) = deps else {
             return Ok(());
         };
-        let wrapper_id = next_element_stable_id(module_spec);
+        let wrapper_id = self.element_id(module_spec, list.body.span().lo);
         html.push_str(&format!(
             "<span {ALBEDO_ID_ATTR}=\"{wrapper_id}\" style=\"display:contents\">{inner}</span>"
         ));
@@ -6757,33 +7198,29 @@ impl ComponentProject {
         // limit is generous next to any real import chain.
         const MAX_IMPORT_DEPTH: u32 = 8;
 
-        let module = self.modules.get(module_spec)?;
-        let binding = module.imports.get(name)?;
-        // Only relative specifiers are project modules. `resolve_import`
-        // already refuses the rest, but returning early keeps the intent local.
-        if !binding.source.starts_with('.') {
+        let Exported::Binding(target, local) = self.resolve_imported(module_spec, name)? else {
             return None;
-        }
-        let target = self.resolve_import(module_spec, &binding.source)?;
-        let target_module = self.modules.get(&target)?;
-
-        // `export default` maps through the module's recorded default local.
-        let local = if binding.export_name == "default" {
-            target_module.default_export.clone()?
-        } else {
-            binding.export_name.clone()
         };
+        let target_module = self.modules.get(&target)?;
 
         // A function export is a component; leave it to the component path.
         if target_module.functions.contains_key(&local) {
             return None;
         }
+        // `import { version } from "./app.json"` is a key of the whole.
+        let json_key = (crate::json_module::is_json_module(&target) && local != "default")
+            .then(|| local.clone());
 
-        let (_, init) = target_module
-            .module_constants
-            .iter()
-            .find(|(const_name, _)| const_name == &local)?
-            .clone();
+        let init = if local == "default" || json_key.is_some() {
+            target_module.default_value.clone()?
+        } else {
+            target_module
+                .module_constants
+                .iter()
+                .find(|(const_name, _)| const_name == &local)?
+                .1
+                .clone()
+        };
 
         let depth = IMPORT_DEPTH.with(std::cell::Cell::get);
         if depth >= MAX_IMPORT_DEPTH {
@@ -6809,7 +7246,10 @@ impl ComponentProject {
             .unwrap_or_else(|error| unrenderable(&error));
 
         IMPORT_DEPTH.with(|d| d.set(depth));
-        Some(value)
+        Some(match json_key {
+            Some(key) => value.get(&key).cloned().unwrap_or(Value::Null),
+            None => value,
+        })
     }
 
     fn resolve_import(&self, current_module: &str, source: &str) -> Option<String> {

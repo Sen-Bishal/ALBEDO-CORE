@@ -244,8 +244,10 @@
    * `disposeRoute` first when replacing a route.
    *
    * The n-th payload island of a component owns the n-th root of that
-   * component in the region. That assumes the payload lists a route's islands
-   * in document order, which is the order the server renders them in.
+   * component in the region: the payload lists a route's islands in document
+   * order. A page drawn per request can hold more roots than the build knew of
+   * (`rows.map((row) => <Counter … />)`). Those are woken like the last one
+   * listed, each with the props on its own root.
    */
   function bootRoute(doc, region) {
     var source = doc || g.document;
@@ -262,18 +264,31 @@
     var payload = readPayload(source);
     var islands = (payload && payload.islands) || [];
     var seenCount = Object.create(null);
-    for (var i = 0; i < islands.length; i++) {
+    var last = Object.create(null);
+    var slots = [];
+    for (var n = 0; n < islands.length; n++) {
+      var listed = islands[n];
+      if (!listed || !listed.trigger) {
+        continue;
+      }
+      var listedId = String(listed.component_id);
+      slots.push({ island: listed, ordinal: seenCount[listedId] || 0 });
+      seenCount[listedId] = (seenCount[listedId] || 0) + 1;
+      last[listedId] = listed;
+    }
+    for (var more in last) {
+      while (rootOf(owner, { island: last[more], ordinal: seenCount[more] })) {
+        slots.push({ island: last[more], ordinal: seenCount[more] });
+        seenCount[more] += 1;
+      }
+    }
+    for (var i = 0; i < slots.length; i++) {
       // An eager island effect can end this entry during hydration.
       if (owner !== entry) {
         break;
       }
-      var island = islands[i];
-      if (!island || !island.trigger) {
-        continue;
-      }
-      var id = String(island.component_id);
-      var slot = { island: island, ordinal: seenCount[id] || 0 };
-      seenCount[id] = slot.ordinal + 1;
+      var slot = slots[i];
+      var island = slot.island;
       if (island.trigger === 'idle') {
         whenIdle(owner, hydrate.bind(null, owner, slot, null));
       } else if (island.trigger === 'visible' || island.trigger === 'interaction') {

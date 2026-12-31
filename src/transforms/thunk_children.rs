@@ -64,7 +64,7 @@ const THUNK_HELPER: &str = "__albedo_t";
 
 /// The JSX pragma this pass recognises. Must match `JsxOptions::pragma` in
 /// `quickjs_engine`'s transpile — they are the two halves of one contract.
-const PRAGMA: &str = "h";
+const PRAGMA: &str = crate::transforms::JSX_FACTORY;
 
 /// Wrap every component call's children in `__albedo_t(() => …)`.
 ///

@@ -4,7 +4,7 @@ use crate::parser::{ComponentParser, ExportTarget, ImportEdge, ImportedName, Par
 use crate::runtime::eval::component::{import_candidates, normalize_specifier};
 use crate::types::*;
 use crate::RenderCompiler;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -104,6 +104,25 @@ impl ProjectScanner {
             }
         }
 
+        // A `.json` file is a module where one of the app's imports it.
+        for (file, importer) in imported_json_files(&components) {
+            let parsed = crate::markdown::read_module_source(&file)
+                .map_err(|err| {
+                    CompilerError::AnalysisFailed(format!("{err} (imported by {importer})"))
+                })
+                .and_then(|source| {
+                    self.parser
+                        .parse_source(&source, file.to_str().unwrap_or("unknown"))
+                });
+            match parsed {
+                Ok(mut module) => components.append(&mut module),
+                Err(err) => failures.push(ScanFailure {
+                    path: file,
+                    message: err.to_string(),
+                }),
+            }
+        }
+
         if matches!(mode, ScanMode::Strict) && !failures.is_empty() {
             let mut detail = String::new();
             for failure in &failures {
@@ -162,6 +181,7 @@ impl ProjectScanner {
             component.effect_profile = parsed.effect_profile;
             component.source_hash = parsed.source_hash;
             component.is_module_only = parsed.is_module_only;
+            component.is_default_export = parsed.is_default_export;
             component.needs_react =
                 !parsed.is_module_only && needs_react.contains(&parsed.file_path);
 
@@ -337,6 +357,46 @@ impl Default for ProjectScanner {
     }
 }
 
+/// The `.json` files the scanned modules import or re-export, each with one
+/// file that does. Written the way the scan writes a path.
+fn imported_json_files(components: &[ParsedComponent]) -> BTreeMap<PathBuf, String> {
+    let mut found = BTreeMap::new();
+    for parsed in components {
+        let reexported = parsed
+            .export_bindings
+            .iter()
+            .filter_map(|edge| match &edge.target {
+                ExportTarget::Imported { source, .. } => Some(source),
+                ExportTarget::Local(_) => None,
+            });
+        let sources = parsed
+            .import_bindings
+            .iter()
+            .map(|binding| &binding.source)
+            .chain(reexported)
+            .chain(&parsed.star_exports);
+        for source in sources.filter(|source| crate::json_module::is_json_import(source)) {
+            let mut file = Path::new(&parsed.file_path)
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .to_path_buf();
+            for part in Path::new(source.as_str()).components() {
+                match part {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir if file.file_name().is_some() => {
+                        file.pop();
+                    }
+                    other => file.push(other),
+                }
+            }
+            found
+                .entry(file)
+                .or_insert_with(|| parsed.file_path.clone());
+        }
+    }
+    found
+}
+
 /// The nodes of every scanned file, keyed by normalized module path.
 type FileIndex<'a> = HashMap<String, Vec<(ComponentId, &'a ParsedComponent)>>;
 
@@ -395,6 +455,10 @@ fn rendered_names(parsed: &ParsedComponent) -> BTreeSet<String> {
 /// enough either: `export { Liker as Vote }` and a barrel's
 /// `export { default as Button } from "./Button"` name a component by a name
 /// it was never declared with (Codex, T-0082 verify round 2).
+///
+/// By ES rules and nothing else, which are the renderers' too
+/// (`ComponentProject::resolve_exported`). A renderer that drew what this does
+/// not link would draw a handler no page gates.
 fn link_import(
     importer: &ParsedComponent,
     binding: &ImportEdge,
@@ -420,50 +484,7 @@ fn link_import(
         // (the `load` edge below), as ES evaluates an unused import.
         _ if !binding.used => Resolved::Missing,
         ImportedName::Default => resolve_export(file, "default", by_file, &mut Memo::new()),
-        ImportedName::Named(name) => {
-            let es = resolve_export(file, name, by_file, &mut Memo::new());
-            // The evaluator's lookup reaches a declaration only through a tag
-            // or value the importer renders. Every arm that links what it
-            // finds needs that, not only the shadowing arm: an unrendered
-            // `import { Vote }` of a file whose `Vote` is private (no export,
-            // or an exported helper under that name) linked the private
-            // component to a public page, and its handler took that page's
-            // gate (CTO verify, 6 Dec: stranger 200, `gate: []`).
-            // T-0087 · through a wrapper too: `const Vote = memo(Liker)` with
-            // `Liker` imported, rendered as `<Vote />`.
-            let renders_binding = rendered_names(importer).contains(&binding.local);
-            match (es, evaluator_lookup(file, name, by_file)) {
-                (es @ (Resolved::Missing | Resolved::Ambiguous), local) => {
-                    if renders_binding {
-                        local
-                    } else {
-                        es
-                    }
-                }
-                // The file declares a component under the imported name and
-                // ES binds the name to a different one (`function Vote` beside
-                // `export * from "./public"`). The evaluator renders the
-                // declaration, ES the export: either may be what the page
-                // serves, so the page walks, and gates, both (Codex, T-0082
-                // verify round 5: the private button rendered on a gated page
-                // and answered a stranger). Only when the importer renders the
-                // binding: an import nothing renders reaches the evaluator
-                // never, and linking the declaration anyway handed it a public
-                // page's looser gate (`review_star_export_does_not_expose_…`).
-                (Resolved::Components(mut ids), Resolved::Components(local)) if renders_binding => {
-                    for id in local {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
-                    }
-                    Resolved::Components(ids)
-                }
-                (Resolved::Value, Resolved::Components(local)) if renders_binding => {
-                    Resolved::Components(local)
-                }
-                (bound, _) => bound,
-            }
-        }
+        ImportedName::Named(name) => resolve_export(file, name, by_file, &mut Memo::new()),
         ImportedName::Namespace => Resolved::Namespace(file.to_string()),
     };
     let rendered = match bound {
@@ -484,30 +505,6 @@ fn link_import(
         },
         rendered,
     }
-}
-
-/// T-0082 · what ALBEDO's static evaluator renders for `import { name } from
-/// "./file"` when `file` has no export of that name: the component `file`
-/// declares under it, exported or not. ES leaves such an import undefined,
-/// but the evaluator looks the name up among the declarations of that one
-/// file (`render_export` → `render_local`), and a component that renders but
-/// no page walks is a component no page gates.
-///
-/// Only that file, because the evaluator never follows a re-export: a private
-/// declaration deeper in a barrel renders nowhere. Applying this lookup at
-/// every step of a barrel's resolution linked an earlier `export *` source's
-/// private `Vote` instead of the later source's public one, and a public page
-/// took the private handler's gate off (Codex, T-0082 verify round 4). T-0086
-/// brings the evaluator to ES; this lookup goes with it.
-fn evaluator_lookup(file: &str, name: &str, by_file: &FileIndex<'_>) -> Resolved {
-    by_file
-        .get(file)
-        .and_then(|nodes| {
-            nodes
-                .iter()
-                .find(|(_, node)| !node.is_module_only && node.name == name)
-        })
-        .map_or(Resolved::Missing, |(id, _)| Resolved::Components(vec![*id]))
 }
 
 /// T-0082 · what an exported name is bound to.
@@ -540,8 +537,6 @@ type Memo = HashMap<(String, String), Option<Resolved>>;
 
 /// T-0082 · the components a dotted member path names inside the namespace of
 /// `file`: `["Button"]`, or `["kit", "Button"]` through a nested namespace.
-/// Strict ES: the evaluator renders no member tag (T-0085), so no
-/// declared-name lookup applies.
 fn resolve_path(file: &str, segments: &[&str], by_file: &FileIndex<'_>) -> Vec<ComponentId> {
     let Some((last, namespaces)) = segments.split_last() else {
         return Vec::new();
@@ -565,9 +560,7 @@ fn resolve_path(file: &str, segments: &[&str], by_file: &FileIndex<'_>) -> Vec<C
 /// then its default export, then its `export *` sources (never for
 /// `default`). A declaration the file does not export is not an export of
 /// it: `function Vote` beside `export * from "./public"` leaves `Vote` bound
-/// to the public one (Codex, T-0082 verify round 3). The evaluator's
-/// declared-name lookup is [`evaluator_lookup`], applied by the importer to
-/// the file it names and nowhere else.
+/// to the public one (Codex, T-0082 verify round 3).
 fn resolve_export(file: &str, name: &str, by_file: &FileIndex<'_>, memo: &mut Memo) -> Resolved {
     let key = (file.to_string(), name.to_string());
     match memo.get(&key) {
@@ -730,7 +723,7 @@ fn resolve_import_to_file<V>(
     source: &str,
     files: &HashMap<String, V>,
 ) -> Option<String> {
-    if !(source.starts_with("./") || source.starts_with("../")) {
+    if !(source.starts_with("./") || source.starts_with("../") || matches!(source, "." | "..")) {
         return None;
     }
     let importer_dir = Path::new(importer_file_path)
@@ -1050,11 +1043,11 @@ mod tests {
             ),
             (
                 "src/routes/b.tsx",
-                "import { Liker } from '../components/Panel';\nexport default function B() { return <Liker />; }\n",
+                "import { Third } from '../components/Panel';\nexport default function B() { return <Third />; }\n",
             ),
         ]);
         assert_eq!(walked(&compiler, "A"), vec!["Spare"]);
-        assert_eq!(walked(&compiler, "B"), vec!["Liker"]);
+        assert_eq!(walked(&compiler, "B"), vec!["Third"]);
     }
 
     #[test]
@@ -1066,8 +1059,7 @@ mod tests {
                 "import * as ui from '../components/Panel';\nexport default function Ns({ wide }) { const Pick = wide ? ui.default : ui.Spare; return <main><ui.Third /><Pick /></main>; }\n",
             ),
             // `Liker` is only Panel's default export, so the namespace has no
-            // `Liker` member: ES leaves `ui.Liker` undefined and the evaluator
-            // renders no member tag (T-0085). Nothing renders it here.
+            // `Liker` member. Nothing renders it here.
             (
                 "src/routes/ghost.tsx",
                 "import * as ui from '../components/Panel';\nexport default function Ghost() { return <ui.Liker />; }\n",
@@ -1309,12 +1301,10 @@ mod tests {
         assert!(walked(&compiler, "Outer").is_empty());
     }
 
-    /// A file that declares `Vote` and star-exports another `Vote`: ES binds
-    /// the export, the static evaluator renders the declaration. A page that
-    /// renders the import walks both; a page that only imports it walks the
-    /// ES binding alone (Codex, T-0082 verify round 5).
+    /// A file that declares `Vote` and star-exports another `Vote`: the import
+    /// is the export, and that is what both renderers draw.
     #[test]
-    fn a_declaration_shadowed_by_a_star_export_is_walked_only_where_rendered() {
+    fn a_private_declaration_beside_a_star_export_is_never_walked() {
         let compiler = graph_of(&[
             (
                 "src/components/public.tsx",
@@ -1333,18 +1323,15 @@ mod tests {
                 "import { Vote } from '../components/Panel';\nexport default function Unused() { return <p>none</p>; }\n",
             ),
         ]);
-        let mut shown = walked(&compiler, "Shown");
-        shown.sort();
-        assert_eq!(shown, vec!["PublicVote", "Vote"]);
+        assert_eq!(walked(&compiler, "Shown"), vec!["PublicVote"]);
         assert!(!walked(&compiler, "Unused").contains(&"Vote".to_string()));
     }
 
-    /// The evaluator's lookup links a private declaration only where the
-    /// importer renders the binding: missing from ES, or bound by ES to a
-    /// helper. An unrendered import linked it, and a public page loosened the
+    /// Importing a name a file does not export, or exports as a helper, links
+    /// nothing the file keeps private. It did, and a public page loosened the
     /// private handler's gate (CTO verify, 6 Dec).
     #[test]
-    fn a_private_declaration_is_linked_only_where_the_import_is_rendered() {
+    fn a_private_declaration_is_linked_by_no_import() {
         for tail in ["", "export * from './helpers';"] {
             let panel = format!("function Vote() {{ return <button>private</button>; }}\n{tail}\n");
             let compiler = graph_of(&[
@@ -1368,7 +1355,7 @@ mod tests {
                     "import { Vote } from '../components/Panel';\nexport const seen = Boolean(Vote);\nexport default function Probed() { return <p>none</p>; }\n",
                 ),
             ]);
-            assert_eq!(walked(&compiler, "Shown"), vec!["Vote"], "tail {tail:?}");
+            assert!(walked(&compiler, "Shown").is_empty(), "tail {tail:?}");
             assert!(walked(&compiler, "Unused").is_empty(), "tail {tail:?}");
             assert!(walked(&compiler, "Probed").is_empty(), "tail {tail:?}");
         }

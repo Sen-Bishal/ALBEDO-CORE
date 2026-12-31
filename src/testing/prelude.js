@@ -611,6 +611,7 @@
     }
   }
   globalThis.h = testH;
+  globalThis.__albedo_h = testH;
 
   function asData(value, path, name) {
     if (value === null || typeof value === 'string' || typeof value === 'boolean') { return value; }

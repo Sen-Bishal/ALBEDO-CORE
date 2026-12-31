@@ -111,6 +111,47 @@ test("misnames a field", () => {
     assert!(text.contains("2 failed"), "{text}");
 }
 
+/// A test imports what a page can: data from a `.json` file, and a component
+/// through the file that gathers them, beside others in its own.
+#[test]
+fn a_test_imports_data_and_reads_a_file_with_several_exports() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let app = init(home.path(), work.path(), "app");
+    write(
+        &app,
+        "src/data/rows.json",
+        r#"[{ "name": "tea" }, { "name": "milk" }]"#,
+    );
+    write(
+        &app,
+        "src/components/Rows.tsx",
+        r#"import rows from "../data/rows.json";
+export const names = rows.map((row) => row.name);
+export default function Rows() { return <ul>{names.map((name) => <li>{name}</li>)}</ul>; }
+"#,
+    );
+    write(
+        &app,
+        "src/components/Rows.test.tsx",
+        r#"import { test, expect, render } from "albedo/test";
+import rows from "../data/rows.json";
+import Rows, { names } from "./Rows";
+import * as whole from "./Rows";
+
+test("reads data", () => {
+  expect(rows.length).toBe(2);
+  expect(names.join()).toBe("tea,milk");
+  expect(whole.names.length).toBe(2);
+  expect(render(<Rows />)).toContain("milk");
+});
+"#,
+    );
+    let (ok, text) = run(albedo(home.path(), &app).arg("test"), "albedo test");
+    assert!(ok, "albedo test failed\n{text}");
+    assert!(text.contains("7 passed"), "{text}");
+}
+
 /// `src/middleware.ts` and `export const auth = "required"` answer a test's
 /// `visit()` exactly as they answer a browser — because the request goes
 /// through the router `serve` binds.

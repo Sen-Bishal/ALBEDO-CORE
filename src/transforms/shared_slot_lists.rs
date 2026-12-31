@@ -28,10 +28,10 @@
 use std::collections::HashMap;
 use swc_common::DUMMY_SP;
 use swc_ecma_ast::{
-    CallExpr, Callee, Expr, ExprOrSpread, Id, Ident, IdentName, ImportSpecifier, JSXAttr,
-    JSXAttrName, JSXAttrOrSpread, JSXAttrValue, JSXElement, JSXElementChild, JSXExpr,
-    JSXExprContainer, Lit, MemberProp, Module, ModuleDecl, ModuleExportName, ModuleItem, Pat, Str,
-    VarDeclarator,
+    BinaryOp, CallExpr, Callee, Expr, ExprOrSpread, Id, Ident, IdentName, ImportSpecifier, JSXAttr,
+    JSXAttrName, JSXAttrOrSpread, JSXAttrValue, JSXElement, JSXElementChild, JSXElementName,
+    JSXExpr, JSXExprContainer, Lit, MemberProp, Module, ModuleDecl, ModuleExportName, ModuleItem,
+    Pat, Str, VarDecl, VarDeclKind, VarDeclarator,
 };
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -317,11 +317,10 @@ struct ScalarSite {
 /// Deliberately narrow in one axis and not the other. Narrow in the same way
 /// [`ListAnchorMarker`] is about the element: it marks only the common
 /// `<span>{…}</span>` shape, because the client paints by replacing the
-/// holder's text, so an element with anything else in it — `<p>Count: {n}</p>`,
-/// two reads in one node, a nested element — must not be stamped, or painting
-/// would eat the sibling content. Those shapes keep today's behaviour
-/// (server-rendered, not live); widening *that* means teaching the client to
-/// bind a specific child text node, which is still a different change.
+/// holder's text, so an element with anything else in it must not be stamped
+/// here, or painting would eat the sibling content. `<p>Count: {n}</p>` and two
+/// reads in one element are [`mark_shared_slot_texts`]'; one with a nested
+/// element stays as the server drew it.
 ///
 /// The member chain is admitted because refusing it did not leave the author
 /// with a working alternative, which is what separates it from the shapes
@@ -447,6 +446,50 @@ fn slot_path_attr(path: &str) -> JSXAttrOrSpread {
     })
 }
 
+/// `name={"value"}`: an expression, so that quotes in it are JavaScript's.
+fn text_attr(name: &str, value: &str) -> JSXAttrOrSpread {
+    JSXAttrOrSpread::JSXAttr(JSXAttr {
+        span: DUMMY_SP,
+        name: JSXAttrName::Ident(IdentName {
+            span: DUMMY_SP,
+            sym: name.into(),
+        }),
+        value: Some(JSXAttrValue::JSXExprContainer(JSXExprContainer {
+            span: DUMMY_SP,
+            expr: JSXExpr::Expr(Box::new(Expr::Lit(Lit::Str(Str {
+                span: DUMMY_SP,
+                value: value.into(),
+                raw: None,
+            })))),
+        })),
+    })
+}
+
+/// `function(root, "text")`.
+fn read_call(function: &str, root: Ident, text: &str) -> Expr {
+    let arg = |expr| ExprOrSpread {
+        spread: None,
+        expr: Box::new(expr),
+    };
+    Expr::Call(CallExpr {
+        span: DUMMY_SP,
+        callee: Callee::Expr(Box::new(Expr::Ident(Ident::new_no_ctxt(
+            function.into(),
+            DUMMY_SP,
+        )))),
+        args: vec![
+            arg(Expr::Ident(root)),
+            arg(Expr::Lit(Lit::Str(Str {
+                span: DUMMY_SP,
+                value: text.into(),
+                raw: None,
+            }))),
+        ],
+        type_args: None,
+        ctxt: Default::default(),
+    })
+}
+
 /// Build `<attr>="topic"` or `<attr>={__albedo_topic("binding")}`.
 ///
 /// Both flavours reach the browser as the same attribute holding the same kind
@@ -539,6 +582,230 @@ fn slot_text_call(root: &str, path: &str) -> Expr {
 /// Defined in `runtime::quickjs_engine`'s hook prelude; only Tier-B ever sees
 /// it, because this pass runs only in that engine's transpile.
 pub const SLOT_TEXT_FN: &str = "__albedo_slot_text";
+
+/// Attribute saying how a holder's whole text is made from its topic's value,
+/// as JSON: a string is itself, `{"p": "a.b"}` is that member of the value (`""`
+/// for the value), and `or` / `nn` is what `||` / `??` gives in its place.
+/// `<p>now {n || 0}</p>` carries `["now ",{"or":0,"p":""}]`.
+pub const SLOT_FILL_ATTR: &str = "data-albedo-slot-text";
+
+/// The render's half of [`SLOT_FILL_ATTR`], in the `QuickJS` hook prelude. The
+/// browser's is `slotFillText` in `assets/albedo-runtime.js`.
+pub const SLOT_FILL_FN: &str = "__albedo_slot_fill";
+
+/// Stamp every element whose text is a shared value among other text, or one
+/// with a default, with [`SLOT_ATTR`] and [`SLOT_FILL_ATTR`].
+///
+/// The rest of what [`mark_shared_slot_scalars`] leaves: the browser paints a
+/// holder's text whole, so it can only take one it can make again. That is text,
+/// members of **one** topic's value, and string or number defaults. Anything
+/// else in there (an element, a prop, a second topic, a sum) and the element is
+/// left as the server drew it.
+///
+/// For markup the server draws. A browser component redraws its own.
+pub fn mark_shared_slot_texts(module: &mut Module) {
+    let idents = collect_shared_slot_idents(module);
+    if idents.is_empty() {
+        return;
+    }
+    let mut defaulted = DefaultedReads {
+        idents: &idents,
+        out: HashMap::new(),
+    };
+    module.visit_with(&mut defaulted);
+    let defaulted = defaulted.out;
+    module.visit_mut_with(&mut SlotTextMarker { idents, defaulted });
+}
+
+/// `const n = read || 0`, which is also what
+/// [`crate::transforms::shared_slots::name_defaulted_slots`] makes of
+/// `const n = useSharedSlot("t") || 0`.
+struct DefaultedReads<'a> {
+    idents: &'a HashMap<Id, SlotAnchor>,
+    out: HashMap<Id, SlotRead>,
+}
+
+impl Visit for DefaultedReads<'_> {
+    fn visit_var_decl(&mut self, decl: &VarDecl) {
+        decl.visit_children_with(self);
+        if decl.kind != VarDeclKind::Const {
+            return;
+        }
+        for one in &decl.decls {
+            let (Pat::Ident(name), Some(init)) = (&one.name, &one.init) else {
+                continue;
+            };
+            let read = slot_read(init, self.idents, &HashMap::new());
+            if let Some(read) = read.filter(|read| read.default.is_some()) {
+                self.out.insert(name.id.to_id(), read);
+            }
+        }
+    }
+}
+
+/// One value in a holder's text.
+#[derive(Clone)]
+struct SlotRead {
+    /// The binding that has the topic's value.
+    root: Ident,
+    path: String,
+    /// `or` or `nn`, and what it gives.
+    default: Option<(&'static str, serde_json::Value)>,
+}
+
+fn slot_read(
+    expr: &Expr,
+    idents: &HashMap<Id, SlotAnchor>,
+    defaulted: &HashMap<Id, SlotRead>,
+) -> Option<SlotRead> {
+    match expr {
+        Expr::Paren(inner) => slot_read(&inner.expr, idents, defaulted),
+        Expr::Bin(bin) => {
+            let how = match bin.op {
+                BinaryOp::LogicalOr => "or",
+                BinaryOp::NullishCoalescing => "nn",
+                _ => return None,
+            };
+            let read = slot_read(&bin.left, idents, &HashMap::new())?;
+            if read.default.is_some() {
+                return None;
+            }
+            let value = match bin.right.as_ref() {
+                Expr::Lit(Lit::Str(text)) => serde_json::Value::from(text.value.to_string()),
+                Expr::Lit(Lit::Num(number)) => serde_json::Value::from(number.value),
+                _ => return None,
+            };
+            Some(SlotRead {
+                default: Some((how, value)),
+                ..read
+            })
+        }
+        _ => {
+            let (root, path) = split_member_chain(expr)?;
+            if let Some(read) = defaulted.get(&root.to_id()) {
+                return path.is_empty().then(|| read.clone());
+            }
+            idents.contains_key(&root.to_id()).then(|| SlotRead {
+                root: root.clone(),
+                path: path.join("."),
+                default: None,
+            })
+        }
+    }
+}
+
+struct SlotTextMarker {
+    idents: HashMap<Id, SlotAnchor>,
+    defaulted: HashMap<Id, SlotRead>,
+}
+
+impl SlotTextMarker {
+    /// The binding `el`'s text reads and the parts of that text, when that is
+    /// all there is in it.
+    fn parts(&self, el: &JSXElement) -> Option<(Ident, Vec<serde_json::Value>)> {
+        let mut root: Option<Ident> = None;
+        let mut parts = Vec::new();
+        for child in &el.children {
+            match child {
+                JSXElementChild::JSXText(text) => {
+                    let text = jsx_text(&text.value);
+                    if !text.is_empty() {
+                        parts.push(serde_json::Value::from(text));
+                    }
+                }
+                JSXElementChild::JSXExprContainer(container) => {
+                    let expr = match &container.expr {
+                        JSXExpr::JSXEmptyExpr(_) => continue,
+                        JSXExpr::Expr(expr) => expr,
+                    };
+                    if let Expr::Lit(Lit::Str(text)) = expr.as_ref() {
+                        parts.push(serde_json::Value::from(text.value.to_string()));
+                        continue;
+                    }
+                    let read = slot_read(expr, &self.idents, &self.defaulted)?;
+                    if root
+                        .as_ref()
+                        .is_some_and(|root| root.to_id() != read.root.to_id())
+                    {
+                        return None;
+                    }
+                    let mut part = serde_json::Map::new();
+                    part.insert("p".to_string(), read.path.into());
+                    if let Some((how, value)) = read.default {
+                        part.insert(how.to_string(), value);
+                    }
+                    parts.push(part.into());
+                    root = Some(read.root);
+                }
+                _ => return None,
+            }
+        }
+        root.map(|root| (root, parts))
+    }
+}
+
+impl VisitMut for SlotTextMarker {
+    fn visit_mut_jsx_element(&mut self, el: &mut JSXElement) {
+        el.visit_mut_children_with(self);
+        // A component decides what its children become, and what these hold is
+        // not text on the page.
+        let JSXElementName::Ident(tag) = &el.opening.name else {
+            return;
+        };
+        if !tag
+            .sym
+            .starts_with(|first: char| first.is_ascii_lowercase())
+            || matches!(tag.sym.as_ref(), "title" | "textarea" | "script" | "style")
+            || has_attr(el, SLOT_ATTR)
+            || has_attr(el, LIST_SLOT_ATTR)
+        {
+            return;
+        }
+        let Some((root, parts)) = self.parts(el) else {
+            return;
+        };
+        let Some(anchor) = self.idents.get(&root.to_id()) else {
+            return;
+        };
+        let parts = serde_json::Value::from(parts).to_string();
+        el.opening.attrs.push(slot_attr(anchor));
+        el.opening.attrs.push(text_attr(SLOT_FILL_ATTR, &parts));
+        el.children = vec![JSXElementChild::JSXExprContainer(JSXExprContainer {
+            span: DUMMY_SP,
+            expr: JSXExpr::Expr(Box::new(read_call(SLOT_FILL_FN, root, &parts))),
+        })];
+    }
+}
+
+/// What React makes of the text between tags: lines are trimmed of the spaces
+/// around them and joined by one, and blank ones are dropped. A no-break space
+/// is not one of those spaces.
+fn jsx_text(raw: &str) -> String {
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let last = lines.len() - 1;
+    let mut out = String::new();
+    for (at, line) in lines.iter().enumerate() {
+        let space = |c: char| matches!(c, ' ' | '\t' | '\r');
+        let line = if at == 0 {
+            line
+        } else {
+            line.trim_start_matches(space)
+        };
+        let line = if at == last {
+            line
+        } else {
+            line.trim_end_matches(space)
+        };
+        if line.is_empty() {
+            continue;
+        }
+        if at != 0 && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
+}
 
 /// The anchor when `expr` is `IDENT.map(...)` and `IDENT` is a shared-slot binding.
 fn map_over_shared_slot(expr: &Expr, idents: &HashMap<Id, SlotAnchor>) -> Option<SlotAnchor> {

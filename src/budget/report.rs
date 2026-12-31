@@ -374,6 +374,7 @@ mod tests {
             fallback_html: None,
             initial_html: None,
             initial_opcode_frame: Vec::new(),
+            passed_markup: std::collections::BTreeMap::new(),
         }
     }
 
@@ -384,9 +385,11 @@ mod tests {
             placeholder_id: format!("ph-{name}"),
             bundle_path: format!("_albedo/wrappers/{name}.mjs"),
             initial_props: serde_json::Value::Null,
+            repeated: false,
             hydration_mode: HydrationMode::Immediate,
             position: position("root", 0),
             side_effects: false,
+            reads_live: false,
             dynamic_prop_keys: Vec::new(),
         }
     }

@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use dom_render_compiler::auth::PrincipalId;
 use dom_render_compiler::ir::opcode::{Instruction, StableId};
+use dom_render_compiler::manifest::holes::{hand_markup, place_markup};
 use dom_render_compiler::manifest::schema::{DataDep, DataSource, SourceTopicSpec, TierBNode};
 use dom_render_compiler::runtime::quickjs_engine::{MetadataRun, RenderRun};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -176,15 +177,15 @@ pub trait TierBRenderRegistry: Send + Sync {
         self.call(render_fn, props, data).await
     }
 
-    /// Render a React island, with what it reads live on this request. Returns
+    /// Render an island with what it reads live on this request. Returns
     /// the markup and the live data it was drawn from, as JSON — the second
     /// whether or not the first succeeded, since the browser draws what a
     /// server could not.
-    async fn call_react(
+    async fn call_live(
         &self,
         render_fn: &str,
         props: &Value,
-        _reads: &ReactReads,
+        _reads: &IslandReads,
         _ctx: &RequestContext,
     ) -> (Result<String, RenderError>, String) {
         (
@@ -214,25 +215,32 @@ pub trait TierBRenderRegistry: Send + Sync {
     }
 }
 
-/// What a route's React islands read live, and the columns its pages may be sent.
+/// What a route's islands read live, and the columns its pages may be sent.
 #[derive(Debug, Clone, Default)]
-pub struct ReactReads {
+pub struct IslandReads {
     pub topics: Vec<String>,
     /// With each `binding` its [`SourceTopicSpec::lookup_key`].
     pub sources: Vec<dom_render_compiler::manifest::schema::SourceTopicSpec>,
+    /// The name each source is bound to, with its key above. The server's render
+    /// of an island without React asks by the name.
+    pub names: Vec<(String, String)>,
     pub columns: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-impl ReactReads {
+impl IslandReads {
     #[must_use]
     pub fn of(route: &dom_render_compiler::manifest::schema::RouteManifest) -> Self {
         let mut reads = Self {
             topics: route.react.topics.clone(),
             sources: route.react.sources.clone(),
+            names: Vec::new(),
             columns: route.shared_slot_columns.clone(),
         };
         for spec in &mut reads.sources {
-            spec.binding = spec.lookup_key();
+            let key = spec.lookup_key();
+            reads
+                .names
+                .push((std::mem::replace(&mut spec.binding, key.clone()), key));
         }
         reads
     }
@@ -345,6 +353,7 @@ pub async fn render_tier_b(
         let value = ctx.resolve(key)?;
         props_obj.insert(key.clone(), value);
     }
+    hand_markup(props_obj, &node.passed_markup);
 
     let mut fetches = node
         .data_deps
@@ -371,7 +380,7 @@ pub async fn render_tier_b(
         .call_with_context(node.render_fn.as_str(), &props, &data, ctx)
         .await?;
 
-    let mut full_html = component_html;
+    let mut full_html = place_markup(component_html, &node.passed_markup);
     for child in &node.tier_a_children {
         full_html = full_html.replace(
             &format!("<!--__SLOT_{}-->", child.placeholder_id),
@@ -644,33 +653,6 @@ impl TierBEntryPlan {
 /// [`PooledTierBRenderRegistry`].
 pub type TierBRenderPlan = HashMap<String, TierBEntryPlan>;
 
-/// Server-context module body for a Tier-C island reached as a dependency of a
-/// server-rendered (Tier-B/async) component — a *client reference* in the
-/// React-Server-Components sense.
-///
-/// The island's real code never runs in the pool engines (the server graph);
-/// its module is swapped for this stub, whose default export renders only the
-/// framework's canonical empty island placeholder (`__albedo_island_placeholder`
-/// in the `QuickJS` prelude). The serve-time island fill pass then replaces that
-/// placeholder with the island's standalone SSR markup + `data-albedo-island`
-/// marker — the identical treatment a Tier-A parent's island child receives, so
-/// both renderers converge on one island representation.
-///
-/// `placeholder_id` is the island node's manifest `placeholder_id`
-/// (`__c_<slug>_<id>`), which contains no markup-significant characters, so the
-/// `{:?}` JS-string encoding is exact.
-///
-/// `props` is handed on, so the placeholder carries what the parent passed
-/// on this request (see [`crate::render::islands`]). The stub used to drop it,
-/// which is why `<Picker id={params.id} />` rendered the id the build saw.
-#[must_use]
-pub fn island_client_reference_stub(placeholder_id: &str) -> String {
-    format!(
-        "export default (function __albedoIslandRef(props) {{ \
-return globalThis.__albedo_island_placeholder({placeholder_id:?}, props); }});"
-    )
-}
-
 /// Production Tier-B render registry: resolves async/server Tier-B components to
 /// real HTML by rendering them through the warmed `QuickJS` [`engine pool`], the
 /// same warmed/concurrent/arena engines that execute `action()` calls.
@@ -914,10 +896,9 @@ impl PooledTierBRenderRegistry {
             })
     }
 
-    /// What a route's React islands read, at its current values, for one
-    /// request: resolved from its params and principal, warmed, and cut to the
-    /// columns the route's live lane is cut to.
-    async fn live_data(&self, reads: &ReactReads, ctx: &RequestContext) -> String {
+    /// What a route's islands read, at its current values, for one request: resolved from its
+    /// params and principal, warmed, and cut to the columns the route's live lane is cut to.
+    async fn live_data(&self, reads: &IslandReads, ctx: &RequestContext) -> String {
         if reads.is_empty() {
             return dom_render_compiler::runtime::quickjs_engine::NO_LIVE_DATA.to_string();
         }
@@ -1052,6 +1033,41 @@ fn host_seed_for(
     serde_json::to_string(&Value::Object(host)).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// [`host_seed_for`] an island drawn from the live data its page carries.
+fn host_from_live(
+    plan: &TierBEntryPlan,
+    reads: &IslandReads,
+    live_json: &str,
+    form_error_spans: &serde_json::Map<String, Value>,
+) -> String {
+    let live: Value = serde_json::from_str(live_json).unwrap_or(Value::Null);
+    let shared: serde_json::Map<String, Value> = live["shared"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(topic, one)| (topic.clone(), one["value"].clone()))
+        .collect();
+    // The names of what the island itself draws last, over another island's.
+    let own = plan
+        .shared_sources
+        .iter()
+        .rev()
+        .map(|spec| (spec.binding.clone(), spec.lookup_key()));
+    let topics: serde_json::Map<String, Value> = reads
+        .names
+        .iter()
+        .cloned()
+        .chain(own)
+        .filter_map(|(name, key)| Some((name, live["topics"].get(&key)?.clone())))
+        .collect();
+    serde_json::json!({
+        "shared": shared,
+        "topics": topics,
+        "formErrorSpans": form_error_spans,
+    })
+    .to_string()
+}
+
 impl PooledTierBRenderRegistry {
     /// One component render through the pool, in as many passes as its calls and
     /// reads need.
@@ -1111,6 +1127,18 @@ impl PooledTierBRenderRegistry {
             &self.form_error_spans,
         );
 
+        self.render_seeded(render_fn, plan, props_json, host_json, ctx)
+            .await
+    }
+
+    async fn render_seeded(
+        &self,
+        render_fn: &str,
+        plan: TierBEntryPlan,
+        props_json: String,
+        host_json: String,
+        ctx: &RequestContext,
+    ) -> Result<String, RenderError> {
         let props_json: Arc<str> = Arc::from(props_json);
         let host_json: Arc<str> = Arc::from(host_json);
         self.drive(
@@ -1163,17 +1191,29 @@ impl TierBRenderRegistry for PooledTierBRenderRegistry {
         }
     }
 
-    async fn call_react(
+    async fn call_live(
         &self,
         render_fn: &str,
         props: &Value,
-        reads: &ReactReads,
+        reads: &IslandReads,
         ctx: &RequestContext,
     ) -> (Result<String, RenderError>, String) {
         let live = self.live_data(reads, ctx).await;
-        let Some(Some(Some(ssr))) = self.plan.get(render_fn).map(|plan| plan.react.clone()) else {
-            // No server build of this React, or no plan: the browser draws it.
-            return (Ok(String::new()), live);
+        let ssr = match self.plan.get(render_fn).cloned() {
+            Some(plan) => match plan.react.clone() {
+                Some(Some(ssr)) => ssr,
+                // No server build of this React: the browser draws it.
+                Some(None) => return (Ok(String::new()), live),
+                None => {
+                    // Drawn from the values the page carries, not read again: the
+                    // browser starts from the one and adopts the other.
+                    let host = host_from_live(&plan, reads, &live, &self.form_error_spans);
+                    let props = serde_json::to_string(props).unwrap_or_else(|_| "{}".to_string());
+                    let html = self.render_seeded(render_fn, plan, props, host, ctx).await;
+                    return (html, live);
+                }
+            },
+            None => return (self.render_pooled(render_fn, props, ctx).await, live),
         };
         let props_json = serde_json::to_string(props).unwrap_or_else(|_| "{}".to_string());
         let html = self
@@ -1485,6 +1525,7 @@ mod tests {
             fallback_html: Some("<p>fallback</p>".to_string()),
             initial_html: None,
             initial_opcode_frame: Vec::new(),
+            passed_markup: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1499,24 +1540,6 @@ mod tests {
             .await
             .expect("tier b should render");
         assert_eq!(html, "<article><p>leaf</p></article>");
-    }
-
-    #[test]
-    fn island_client_reference_stub_emits_placeholder_call() {
-        // The server-graph stub for a Tier-C island must call the prelude
-        // placeholder primitive with the island's exact manifest placeholder id
-        // and export it as default — no island code, no other output. It hands
-        // on `props`: dropping them is what froze an island under a per-request
-        // page at the value the build saw.
-        let stub = island_client_reference_stub("__c_progress_7");
-        assert!(
-            stub.contains("globalThis.__albedo_island_placeholder(\"__c_progress_7\", props)"),
-            "stub must call the placeholder primitive with the pid and props: {stub}"
-        );
-        assert!(
-            stub.trim_start().starts_with("export default"),
-            "stub must be the module's default export: {stub}"
-        );
     }
 
     #[test]

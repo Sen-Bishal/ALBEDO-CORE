@@ -150,7 +150,7 @@
       "tier_a_root": [
         {
           "component_id": "App",
-          "html": "<div class=\"App\" data-albedo-id=\"129650436\"><header class=\"header\" data-albedo-id=\"1081630672\"><h1 data-albedo-id=\"1098408291\">My App</h1><nav data-albedo-id=\"934137559\"><div id=\"__b_button_1\" data-albedo-tier=\"b\"></div><div id=\"__b_button_1\" data-albedo-tier=\"b\"></div><div id=\"__b_button_1\" data-albedo-tier=\"b\"></div></nav></header><div class=\"hero\" data-albedo-id=\"1876320238\"><img data-albedo-id=\"1893097857\" /><h1 data-albedo-id=\"1842765000\">Welcome</h1></div><section class=\"features\" data-albedo-id=\"2895140210\"><div class=\"card\" data-albedo-id=\"3531195427\"><h3 data-albedo-id=\"3514417808\">Fast</h3></div><div class=\"card\" data-albedo-id=\"3564750665\"><h3 data-albedo-id=\"3547973046\">Reliable</h3></div><div class=\"card\" data-albedo-id=\"3598305903\"><h3 data-albedo-id=\"3581528284\">Scalable</h3></div></section><footer data-albedo-id=\"12973322\"><p data-albedo-id=\"29750941\">© 2026 My App</p></footer></div>",
+          "html": "<div class=\"App\" data-albedo-id=\"129650436\"><header class=\"header\" data-albedo-id=\"1081630672\"><h1 data-albedo-id=\"1098408291\">My App</h1><nav data-albedo-id=\"934137559\"><div id=\"__b_button_1\" data-albedo-tier=\"b\"></div><div id=\"__b_button_1-2\" data-albedo-tier=\"b\"></div><div id=\"__b_button_1-3\" data-albedo-tier=\"b\"></div></nav></header><div class=\"hero\" data-albedo-id=\"1876320238\"><img data-albedo-id=\"1893097857\" /><h1 data-albedo-id=\"1842765000\">Welcome</h1></div><section class=\"features\" data-albedo-id=\"2895140210\"><div class=\"card\" data-albedo-id=\"3531195427\"><h3 data-albedo-id=\"3514417808\">Fast</h3></div><div class=\"card\" data-albedo-id=\"3564750665\"><h3 data-albedo-id=\"3547973046\">Reliable</h3></div><div class=\"card\" data-albedo-id=\"3598305903\"><h3 data-albedo-id=\"3581528284\">Scalable</h3></div></section><footer data-albedo-id=\"12973322\"><p data-albedo-id=\"29750941\">© 2026 My App</p></footer></div>",
           "placeholder_id": "__a_app_0",
           "position": {
             "order": 0,
@@ -165,7 +165,7 @@
           "data_deps": [],
           "dynamic_prop_keys": [],
           "fallback_html": "<div data-albedo-fallback=\"Button\"></div>",
-          "initial_html": "<button data-albedo-id=\"4151434149\"></button>",
+          "initial_html": "<button data-albedo-id=\"4151434149\">Home</button>",
           "initial_opcode_frame": [],
           "placeholder_id": "__b_button_1",
           "position": {
@@ -175,6 +175,51 @@
           },
           "render_fn": "render::Button",
           "static_props": {
+            "children": "Home",
+            "component_id": 1,
+            "component_name": "Button"
+          },
+          "tier_a_children": [],
+          "timeout_ms": 2000
+        },
+        {
+          "component_id": "Button",
+          "data_deps": [],
+          "dynamic_prop_keys": [],
+          "fallback_html": "<div data-albedo-fallback=\"Button\"></div>",
+          "initial_html": "<button data-albedo-id=\"4151434149\">About</button>",
+          "initial_opcode_frame": [],
+          "placeholder_id": "__b_button_1-2",
+          "position": {
+            "order": 1,
+            "parent_placeholder": "__albedo_route_island__",
+            "slot": "default"
+          },
+          "render_fn": "render::Button",
+          "static_props": {
+            "children": "About",
+            "component_id": 1,
+            "component_name": "Button"
+          },
+          "tier_a_children": [],
+          "timeout_ms": 2000
+        },
+        {
+          "component_id": "Button",
+          "data_deps": [],
+          "dynamic_prop_keys": [],
+          "fallback_html": "<div data-albedo-fallback=\"Button\"></div>",
+          "initial_html": "<button data-albedo-id=\"4151434149\">Contact</button>",
+          "initial_opcode_frame": [],
+          "placeholder_id": "__b_button_1-3",
+          "position": {
+            "order": 1,
+            "parent_placeholder": "__albedo_route_island__",
+            "slot": "default"
+          },
+          "render_fn": "render::Button",
+          "static_props": {
+            "children": "Contact",
             "component_id": 1,
             "component_name": "Button"
           },

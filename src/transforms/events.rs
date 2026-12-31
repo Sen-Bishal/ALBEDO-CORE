@@ -28,9 +28,10 @@
 
 use std::collections::HashSet;
 use swc_ecma_ast::{
-    BlockStmtOrExpr, Callee, Decl, Expr, ExprStmt, JSXAttrName, JSXAttrOrSpread, JSXAttrValue,
-    JSXElement, JSXElementChild, JSXExpr, MemberProp, Pat, Stmt,
+    BlockStmtOrExpr, Callee, Decl, Expr, ExprStmt, ForHead, JSXAttrName, JSXAttrOrSpread,
+    JSXAttrValue, JSXElement, JSXElementChild, JSXExpr, MemberProp, Pat, Stmt,
 };
+use swc_ecma_visit::{Visit, VisitWith};
 
 /// One JSX `on*` handler extracted from a component body.
 #[derive(Debug, Clone)]
@@ -164,6 +165,76 @@ fn handler_body_from_expr(expr: &Expr) -> Option<LocalHandler> {
     }
 }
 
+/// The events of handlers written where [`extract_handlers_in_function`] does
+/// not reach: inside a loop's callback, after `&&`. The browser is told only of
+/// the extracted ones, so these are never connected.
+#[must_use]
+pub fn unconnected_events(stmts: &[Stmt], extracted: &[HandlerExtract]) -> Vec<String> {
+    struct All<'a> {
+        locals: &'a Locals,
+        found: Vec<HandlerExtract>,
+    }
+    impl Visit for All<'_> {
+        fn visit_jsx_element(&mut self, element: &JSXElement) {
+            extract_from_attributes(element, self.locals, &mut self.found);
+            element.visit_children_with(self);
+        }
+    }
+    let locals = extract_local_handler_defs(stmts);
+    let mut all = All {
+        locals: &locals,
+        found: Vec::new(),
+    };
+    stmts.visit_with(&mut all);
+    let mut events: Vec<String> = all.found.into_iter().map(|h| h.event_name).collect();
+    for handler in extracted {
+        if let Some(at) = events.iter().position(|one| *one == handler.event_name) {
+            events.swap_remove(at);
+        }
+    }
+    events.sort();
+    events
+}
+
+/// Every name a component's own body gives a value to at its top level.
+#[must_use]
+pub fn names_declared_in(stmts: &[Stmt]) -> HashSet<String> {
+    let mut scope = ScopeStack::new();
+    scope.push();
+    for stmt in stmts {
+        match stmt {
+            Stmt::Decl(Decl::Var(var)) => {
+                for decl in &var.decls {
+                    bind_pat(&decl.name, &mut scope);
+                }
+            }
+            Stmt::Decl(Decl::Fn(function)) => scope.bind(function.ident.sym.to_string()),
+            _ => {}
+        }
+    }
+    scope.frames.pop().unwrap_or_default()
+}
+
+/// Every name written anywhere in a component's body, but for its own locals'.
+#[must_use]
+pub fn names_written_in(stmts: &[Stmt]) -> HashSet<String> {
+    use swc_ecma_visit::{Visit, VisitWith};
+    #[derive(Default)]
+    struct Names(HashSet<String>);
+    impl Visit for Names {
+        fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+            self.0.insert(ident.sym.to_string());
+        }
+    }
+    let mut names = Names::default();
+    for stmt in stmts {
+        stmt.visit_with(&mut names);
+    }
+    let own = names_declared_in(stmts);
+    names.0.retain(|name| !own.contains(name));
+    names.0
+}
+
 type Locals = std::collections::HashMap<String, LocalHandler>;
 
 fn visit_stmt_for_jsx(stmt: &Stmt, locals: &Locals, sink: &mut Vec<HandlerExtract>) {
@@ -208,6 +279,13 @@ fn visit_expr_for_jsx(expr: &Expr, locals: &Locals, sink: &mut Vec<HandlerExtrac
 }
 
 fn visit_element(element: &JSXElement, locals: &Locals, sink: &mut Vec<HandlerExtract>) {
+    extract_from_attributes(element, locals, sink);
+    for child in &element.children {
+        visit_child(child, locals, sink);
+    }
+}
+
+fn extract_from_attributes(element: &JSXElement, locals: &Locals, sink: &mut Vec<HandlerExtract>) {
     for attr in &element.opening.attrs {
         let JSXAttrOrSpread::JSXAttr(attr) = attr else {
             continue;
@@ -258,9 +336,6 @@ fn visit_element(element: &JSXElement, locals: &Locals, sink: &mut Vec<HandlerEx
             event_param,
         });
     }
-    for child in &element.children {
-        visit_child(child, locals, sink);
-    }
 }
 
 fn visit_child(child: &JSXElementChild, locals: &Locals, sink: &mut Vec<HandlerExtract>) {
@@ -304,6 +379,9 @@ fn visit_child(child: &JSXElementChild, locals: &Locals, sink: &mut Vec<HandlerE
 /// Collect every free identifier referenced by a handler body.
 pub fn collect_free_idents_in_handler_body(body: &HandlerBody) -> HashSet<String> {
     let mut scope = ScopeStack::new();
+    // The body's own `const`s are its locals; without a frame to hold them they
+    // counted as names it needs from outside.
+    scope.push();
     let mut sink: HashSet<String> = HashSet::new();
     match body {
         HandlerBody::Expr(expr) => collect_in_expr(expr, &mut scope, &mut sink),
@@ -371,6 +449,57 @@ fn collect_in_stmt(stmt: &Stmt, scope: &mut ScopeStack, sink: &mut HashSet<Strin
                 collect_in_stmt(alt, scope, sink);
             }
         }
+        Stmt::Decl(Decl::Fn(function)) => {
+            scope.bind(function.ident.sym.to_string());
+            scope.push();
+            for param in &function.function.params {
+                bind_pat(&param.pat, scope);
+            }
+            for s in function.function.body.iter().flat_map(|b| &b.stmts) {
+                collect_in_stmt(s, scope, sink);
+            }
+            scope.pop();
+        }
+        Stmt::Throw(node) => collect_in_expr(&node.arg, scope, sink),
+        Stmt::Try(node) => {
+            scope.push();
+            for s in &node.block.stmts {
+                collect_in_stmt(s, scope, sink);
+            }
+            scope.pop();
+            if let Some(handler) = &node.handler {
+                scope.push();
+                if let Some(param) = &handler.param {
+                    bind_pat(param, scope);
+                }
+                for s in &handler.body.stmts {
+                    collect_in_stmt(s, scope, sink);
+                }
+                scope.pop();
+            }
+            if let Some(finalizer) = &node.finalizer {
+                scope.push();
+                for s in &finalizer.stmts {
+                    collect_in_stmt(s, scope, sink);
+                }
+                scope.pop();
+            }
+        }
+        Stmt::ForOf(node) => {
+            collect_in_expr(&node.right, scope, sink);
+            scope.push();
+            if let ForHead::VarDecl(var) = &node.left {
+                for decl in &var.decls {
+                    bind_pat(&decl.name, scope);
+                }
+            }
+            collect_in_stmt(&node.body, scope, sink);
+            scope.pop();
+        }
+        Stmt::While(node) => {
+            collect_in_expr(&node.test, scope, sink);
+            collect_in_stmt(&node.body, scope, sink);
+        }
         _ => {}
     }
 }
@@ -404,6 +533,13 @@ fn collect_in_expr(expr: &Expr, scope: &mut ScopeStack, sink: &mut HashSet<Strin
             collect_in_expr(&bin.right, scope, sink);
         }
         Expr::Unary(unary) => collect_in_expr(&unary.arg, scope, sink),
+        Expr::Await(node) => collect_in_expr(&node.arg, scope, sink),
+        Expr::Assign(node) => collect_in_expr(&node.right, scope, sink),
+        Expr::Seq(node) => {
+            for e in &node.exprs {
+                collect_in_expr(e, scope, sink);
+            }
+        }
         Expr::Cond(cond) => {
             collect_in_expr(&cond.test, scope, sink);
             collect_in_expr(&cond.cons, scope, sink);
@@ -422,9 +558,21 @@ fn collect_in_expr(expr: &Expr, scope: &mut ScopeStack, sink: &mut HashSet<Strin
         }
         Expr::Object(object) => {
             for prop in &object.props {
-                if let swc_ecma_ast::PropOrSpread::Prop(p) = prop {
-                    if let swc_ecma_ast::Prop::KeyValue(kv) = p.as_ref() {
-                        collect_in_expr(&kv.value, scope, sink);
+                match prop {
+                    swc_ecma_ast::PropOrSpread::Prop(p) => match p.as_ref() {
+                        swc_ecma_ast::Prop::KeyValue(kv) => {
+                            collect_in_expr(&kv.value, scope, sink);
+                        }
+                        swc_ecma_ast::Prop::Shorthand(ident) => {
+                            let name = ident.sym.to_string();
+                            if !scope.contains(&name) {
+                                sink.insert(name);
+                            }
+                        }
+                        _ => {}
+                    },
+                    swc_ecma_ast::PropOrSpread::Spread(spread) => {
+                        collect_in_expr(&spread.expr, scope, sink);
                     }
                 }
             }

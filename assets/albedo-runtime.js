@@ -293,6 +293,8 @@ export function createActionDispatcher({ bakabox, endpoint = DEFAULT_ACTION_ENDP
  *   `data-albedo-id` exists on SSR'd `useSharedSlot` markup to bind through).
  * @property {string[]} [path]      Projection from the topic's value to what this holder
  *   paints, from `data-albedo-slot-path`. Only ever set on an anchor site.
+ * @property {Array<string|object>} [parts]  How the holder's whole text is made, from
+ *   `data-albedo-slot-text` (see `slotFillText`). Only ever set on an anchor site.
  */
 
 /**
@@ -317,6 +319,40 @@ export function slotValueText(value) {
     return '';
   }
   return typeof text === 'string' ? text : '';
+}
+
+/**
+ * The whole text of a holder with more in it than one value, by the parts it
+ * carries as `data-albedo-slot-text`: a string is itself, `{p}` a member of the
+ * topic's value, `or` / `nn` what `||` / `??` gives in its place. The server
+ * draws it by the same rule (`__albedo_slot_fill`). `null` leaves its text alone:
+ * a topic nobody has written has an empty value, which is not JSON.
+ *
+ * @param {string} decoded
+ * @param {Array<string|{p: string, or?: unknown, nn?: unknown}>} parts
+ * @returns {string|null}
+ */
+export function slotFillText(decoded, parts) {
+  let topic;
+  try {
+    topic = JSON.parse(decoded);
+  } catch (err) {
+    return null;
+  }
+  const text = (value) => {
+    if (value === false) return '';
+    return Array.isArray(value) ? value.map(text).join('') : slotValueText(value);
+  };
+  return parts.map((part) => {
+    if (typeof part === 'string') return part;
+    let value = topic;
+    for (const segment of part.p ? part.p.split('.') : []) {
+      value = value === null || typeof value !== 'object' ? undefined : value[segment];
+    }
+    if ('or' in part) value = value || part.or;
+    if ('nn' in part) value = value ?? part.nn;
+    return text(value);
+  }).join('');
 }
 
 /**
@@ -486,6 +522,11 @@ export class Bakabox {
 
     /** Map<StableId.0, Element> */
     this.nodes = new Map();
+    // Map<StableId, Element[]> — the other elements carrying an id `nodes`
+    // already has. A page that uses one server component twice draws its markup
+    // twice with the same ids. What a frame binds, it binds on every copy; what
+    // it writes to one node (a form's own error) goes to `nodes`' alone.
+    this._copies = new Map();
     /** Map<TagId, string> — intern mirror for element tag names. */
     this.tags = new Map();
     /** Map<AttrId, string> — intern mirror for attribute names. */
@@ -568,6 +609,12 @@ export class Bakabox {
       const raw = el.getAttribute(this.anchorAttribute);
       const id = Number.parseInt(raw, 10);
       if (Number.isFinite(id) && id >= 0) {
+        const known = this.nodes.get(id);
+        if (known && known !== el && known.isConnected === true) {
+          const others = (this._copies.get(id) || []).filter((other) => other !== el && other.isConnected);
+          if (!others.includes(known)) others.push(known);
+          this._copies.set(id, others);
+        }
         this.nodes.set(id, el);
         seeded += 1;
       }
@@ -733,22 +780,26 @@ export class Bakabox {
   }
 
   _opBindEvent({ stableId, eventId, proxyId }) {
-    const element = this._requireNode(stableId, 'BindEvent');
+    this._requireNode(stableId, 'BindEvent');
     const named = this._lookupIntern(this.events, eventId, 'event');
     // React's `onDoubleClick`; the browser's name for it is shorter.
     const eventName = named === 'doubleclick' ? 'dblclick' : named;
     const dispatcher = this.eventDispatcher;
-    const listener = (event) => dispatcher(proxyId, event);
-    element.addEventListener(eventName, listener);
-    // T-0147 · remembered so `forgetRegion` can take it off again: a region
-    // that is given up must not keep running its handlers (a binding-mode
-    // island's would still emit `SlotSet`s) or keep their closures alive.
-    let bound = this._listeners.get(element);
-    if (!bound) {
-      bound = [];
-      this._listeners.set(element, bound);
+    for (const element of this._elements(stableId)) {
+      // T-0147 · remembered so `forgetRegion` can take it off again: a region
+      // that is given up must not keep running its handlers (a binding-mode
+      // island's would still emit `SlotSet`s) or keep their closures alive.
+      let bound = this._listeners.get(element);
+      if (!bound) {
+        bound = [];
+        this._listeners.set(element, bound);
+      }
+      // Each copy of a component has a frame, and each frame binds every copy.
+      if (bound.some((one) => one.eventName === eventName && one.proxyId === proxyId)) continue;
+      const listener = (event) => dispatcher(proxyId, event);
+      element.addEventListener(eventName, listener);
+      bound.push({ eventName, proxyId, listener });
     }
-    bound.push({ eventName, listener });
   }
 
   _opBindSlot({ stableId, slotId }) {
@@ -815,7 +866,7 @@ export class Bakabox {
   }
 
   _opSlotSet({ slotId, value }) {
-    // A React island reads the value itself; nothing of it is painted here.
+    // An island reads the value itself; nothing of it is painted here.
     const live = globalThis.__albedo_live;
     if (live) live.set(slotId, this._decodeBytes(value));
     const sites = this.slots.get(slotId);
@@ -848,41 +899,44 @@ export class Bakabox {
     // topic's EMPTY value from blanking a holder that SSR filled.
     const paint = slotAnchorText(decoded, undefined);
     for (const site of sites) {
-      if (site.kind === 'text') {
-        const element = this._siteElement(site);
-        if (!element) continue;
-        // A scanned anchor may project into the value (`data-albedo-slot-path`);
-        // `null` means the value said nothing this holder can show, so leave the
-        // server's text rather than blanking it.
-        const text = site.element ? slotAnchorText(decoded, site.path) : paint;
-        if (text === null) continue;
-        // Fine-grained patch: mutate the existing server-rendered text node in
-        // place rather than replacing the subtree, so the DOM node identity the
-        // page was painted with survives the update. Falls back to `textContent`
-        // when the element isn't holding a lone text node.
-        const first = element.firstChild;
-        if (first && first.nodeType === 3) {
-          first.nodeValue = text;
-        } else {
-          element.textContent = text;
-        }
-      } else if (site.kind === 'attr') {
-        // Same rule as text: an attribute is a string, so `class={label}` must
-        // set `green`, not `"green"`. This was the same quoting bug wearing a
-        // different site kind.
-        const element = this._siteElement(site);
-        const attrName = site.attrName || this.attrs.get(site.attrId);
-        if (element && attrName) writeAttribute(element, attrName, safeAttributeValue(attrName, paint));
-      } else if (site.kind === 'html') {
-        const element = this._siteElement(site);
-        if (element) element.innerHTML = paint;
-      }
-      // 'sentinel' sites from bare BindSlot are intentionally skipped.
+      for (const element of this._siteElements(site)) this._paintSite(site, element, decoded, paint);
     }
   }
 
+  /** Paint one slot value into one element of a site. See `_opSlotSet`. */
+  _paintSite(site, element, decoded, paint) {
+    if (site.kind === 'text') {
+      // A scanned anchor may project into the value (`data-albedo-slot-path`);
+      // `null` means the value said nothing this holder can show, so leave the
+      // server's text rather than blanking it.
+      let text = paint;
+      if (site.parts) text = slotFillText(decoded, site.parts);
+      else if (site.element) text = slotAnchorText(decoded, site.path);
+      if (text === null) return;
+      // Fine-grained patch: mutate the existing server-rendered text node in
+      // place rather than replacing the subtree, so the DOM node identity the
+      // page was painted with survives the update. Falls back to `textContent`
+      // when the element isn't holding a lone text node.
+      const first = element.firstChild;
+      if (first && first.nodeType === 3) {
+        first.nodeValue = text;
+      } else {
+        element.textContent = text;
+      }
+    } else if (site.kind === 'attr') {
+      // Same rule as text: an attribute is a string, so `class={label}` must
+      // set `green`, not `"green"`. This was the same quoting bug wearing a
+      // different site kind.
+      const attrName = site.attrName || this.attrs.get(site.attrId);
+      if (attrName) writeAttribute(element, attrName, safeAttributeValue(attrName, paint));
+    } else if (site.kind === 'html') {
+      element.innerHTML = paint;
+    }
+    // 'sentinel' sites from bare BindSlot are intentionally skipped.
+  }
+
   /**
-   * The element a binding site paints into.
+   * The elements a binding site paints into: one, and any copy of it.
    *
    * Phase-K sites carry a `stableId` and resolve through `nodes`. A broadcast
    * scalar anchor carries the ELEMENT directly, because SSR markup for a
@@ -890,8 +944,16 @@ export class Bakabox {
    * `data-albedo-id` to key on — the same reason `_registerListAnchor` stores
    * its `<ul>` by reference rather than by id.
    */
-  _siteElement(site) {
-    return site.element || this.nodes.get(site.stableId);
+  _siteElements(site) {
+    return site.element ? [site.element] : this._elements(site.stableId);
+  }
+
+  /** Every element carrying `stableId`, the one `nodes` holds first. */
+  _elements(stableId) {
+    const element = this.nodes.get(stableId);
+    if (!element) return [];
+    const copies = this._copies.get(stableId);
+    return copies ? [element, ...copies] : [element];
   }
 
   // ── Keyed-list handlers (z-set delta sink) ─────────────────────────
@@ -905,7 +967,8 @@ export class Bakabox {
    * `SlotDelta` that arrived before this binding.
    */
   _opSetListRef({ stableId, slotId }) {
-    this._registerListAnchor(slotId, this._requireNode(stableId, 'SetListRef'));
+    this._requireNode(stableId, 'SetListRef');
+    for (const element of this._elements(stableId)) this._registerListAnchor(slotId, element);
   }
 
   /**
@@ -985,6 +1048,11 @@ export class Bakabox {
     return rowsByKey;
   }
 
+  /** An island draws what it reads itself; painting it too would be two hands on one node. */
+  _inIsland(anchor) {
+    return !!anchor.closest && !!anchor.closest('[data-albedo-island]');
+  }
+
   /**
    * B3 · adopt every server-rendered shared-slot list under `scope` (default
    * `document`). A `data-albedo-list-slot="topic"` container (stamped by the B2
@@ -1000,7 +1068,7 @@ export class Bakabox {
     const anchors = root.querySelectorAll('[data-albedo-list-slot]');
     for (const anchor of anchors) {
       const topic = anchor.getAttribute('data-albedo-list-slot');
-      if (topic === null || topic === undefined) continue;
+      if (topic === null || topic === undefined || this._inIsland(anchor)) continue;
       const slotId = topicSlotId(topic);
       // No per-SLOT skip here. `querySelectorAll` already finds every anchor
       // for the topic, and skipping on `listSlots.has(slotId)` threw away all
@@ -1024,12 +1092,12 @@ export class Bakabox {
    * Registration replays any `SlotSet` that arrived first, which is the whole
    * point: the value was already sitting in `pendingSlotValues`.
    */
-  _registerSlotAnchor(slotId, element, path) {
+  _registerSlotAnchor(slotId, element, path, parts) {
     const sites = this._ensureSlot(slotId);
     for (const site of sites) {
       if (site.kind === 'text' && site.element === element) return;
     }
-    sites.push({ kind: 'text', element, path });
+    sites.push({ kind: 'text', element, path, parts });
     this._replayPendingSlotValue(slotId);
   }
 
@@ -1050,13 +1118,14 @@ export class Bakabox {
     const anchors = root.querySelectorAll('[data-albedo-slot]');
     for (const anchor of anchors) {
       const topic = anchor.getAttribute('data-albedo-slot');
-      if (topic === null || topic === undefined) continue;
+      if (topic === null || topic === undefined || this._inIsland(anchor)) continue;
       // `data-albedo-slot-path` is present only where the holder paints a
       // member of the topic's value (`<span>{status.state}</span>`); the
       // segments are JS identifiers, so `.` cannot occur inside one.
+      const rawParts = anchor.getAttribute('data-albedo-slot-text');
       const rawPath = anchor.getAttribute('data-albedo-slot-path');
       const path = rawPath ? rawPath.split('.') : undefined;
-      this._registerSlotAnchor(topicSlotId(topic), anchor, path);
+      this._registerSlotAnchor(topicSlotId(topic), anchor, path, rawParts ? JSON.parse(rawParts) : undefined);
     }
   }
 
@@ -1077,13 +1146,29 @@ export class Bakabox {
   forgetRegion(region) {
     if (!region || typeof region.contains !== 'function') return;
     const inside = (el) => !!el && region.contains(el);
+    const release = (el) => {
+      const bound = this._listeners.get(el);
+      if (!bound) return;
+      for (const { eventName, listener } of bound) el.removeEventListener(eventName, listener);
+      this._listeners.delete(el);
+    };
+    for (const [id, copies] of this._copies) {
+      const kept = copies.filter((el) => !inside(el));
+      if (kept.length === copies.length) continue;
+      copies.filter(inside).forEach(release);
+      if (kept.length === 0) this._copies.delete(id);
+      else this._copies.set(id, kept);
+    }
     for (const [id, el] of this.nodes) {
       if (!inside(el)) continue;
-      this.nodes.delete(id);
-      const bound = this._listeners.get(el);
-      if (bound) {
-        for (const { eventName, listener } of bound) el.removeEventListener(eventName, listener);
-        this._listeners.delete(el);
+      release(el);
+      // A copy outside the region takes its place.
+      const copies = this._copies.get(id);
+      if (copies) {
+        this.nodes.set(id, copies.shift());
+        if (copies.length === 0) this._copies.delete(id);
+      } else {
+        this.nodes.delete(id);
       }
     }
     for (const [slotId, sites] of this.slots) {

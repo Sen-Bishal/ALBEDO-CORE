@@ -39,8 +39,8 @@
 
 use crate::render::tier_b::{RequestContext, TierBRenderRegistry};
 use crate::renderer_runtime::{
-    is_serve_wireable, live_data_html, mark_island_html, react_island_html,
-    reactive_install_script, IslandRender, RequestIsland, RouteHydration,
+    is_serve_wireable, island_copy, island_copy_html, live_data_html, mark_island_html,
+    react_island_html, reactive_install_script, IslandRender, RequestIsland, RouteHydration,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
@@ -115,9 +115,52 @@ pub async fn render_request_islands(
     occurrences.sort_by_key(|occurrence| occurrence.start);
 
     let mut renders = FuturesUnordered::new();
+    let mut replacements: HashMap<usize, String> = HashMap::new();
+    // A page drawn per request can draw one island any number of times: each
+    // after the first is told apart, as the build does for a static page's.
+    let mut drawn: HashMap<&str, usize> = HashMap::new();
+    let copies: Vec<Option<String>> = occurrences
+        .iter()
+        .map(|occurrence| {
+            let count = drawn.entry(&occurrence.placeholder_id).or_default();
+            *count += 1;
+            match *count {
+                1 => island_copy(&occurrence.placeholder_id).map(ToString::to_string),
+                n => Some(format!("r{n}")),
+            }
+        })
+        .collect();
+    let told_apart = |index: usize, markup: String| -> String {
+        let Some(copy) = &copies[index] else {
+            return markup;
+        };
+        match &hydration.islands[&occurrences[index].placeholder_id].render {
+            IslandRender::Binding { .. } => markup,
+            IslandRender::Hydrate {
+                component_id,
+                entry,
+                ..
+            } => island_copy_html(&markup, *component_id, entry, copy),
+            IslandRender::React { component_id, .. } => {
+                island_copy_html(&markup, *component_id, "", copy)
+            }
+        }
+    };
     for (index, occurrence) in occurrences.iter().enumerate() {
         let island = &hydration.islands[&occurrence.placeholder_id];
         let Some(props) = request_props(island, occurrence.carried.as_ref(), ctx) else {
+            if copies[index]
+                .as_deref()
+                .is_some_and(|copy| copy.starts_with('r'))
+            {
+                let boot = hydration
+                    .placeholders
+                    .iter()
+                    .find(|(id, _)| *id == occurrence.placeholder_id);
+                if let Some((_, boot)) = boot {
+                    replacements.insert(index, told_apart(index, boot.clone()));
+                }
+            }
             continue;
         };
         renders.push(async move {
@@ -126,13 +169,12 @@ pub async fn render_request_islands(
         });
     }
 
-    let mut replacements: HashMap<usize, String> = HashMap::new();
     let mut installs = Vec::new();
     while let Some((index, rendered)) = renders.next().await {
         let occurrence = &occurrences[index];
         match rendered {
             Ok((markup, install)) => {
-                replacements.insert(index, markup);
+                replacements.insert(index, told_apart(index, markup));
                 if let Some(install) = install {
                     installs.push((occurrence.placeholder_id.clone(), install));
                 }
@@ -240,12 +282,21 @@ async fn render_island(
         IslandRender::Hydrate {
             plan_key,
             component_id,
+            ..
         } => {
-            let html = registry
-                .call(plan_key, &props, &HashMap::new())
-                .await
-                .map_err(|err| err.to_string())?;
-            Ok((mark_island_html(&html, *component_id, Some(&props)), None))
+            let (html, live) = match &island.reads {
+                Some(reads) => {
+                    let (html, live) = registry.call_live(plan_key, &props, reads, ctx).await;
+                    (html, Some(live))
+                }
+                None => (registry.call(plan_key, &props, &HashMap::new()).await, None),
+            };
+            let html = html.map_err(|err| err.to_string())?;
+            let mut markup = mark_island_html(&html, *component_id, Some(&props));
+            if let Some(live) = live {
+                markup.push_str(&live_data_html(&live));
+            }
+            Ok((markup, None))
         }
         IslandRender::React {
             plan_key,
@@ -255,7 +306,7 @@ async fn render_island(
             // props; the boot render would show another request's.
             let (rendered, live) = match &island.reads {
                 Some(reads) => {
-                    let (html, live) = registry.call_react(plan_key, &props, reads, ctx).await;
+                    let (html, live) = registry.call_live(plan_key, &props, reads, ctx).await;
                     (html, Some(live))
                 }
                 None => (registry.call(plan_key, &props, &HashMap::new()).await, None),
@@ -386,6 +437,7 @@ mod tests {
                 render: IslandRender::Hydrate {
                     plan_key: "island:Picker".to_string(),
                     component_id: 2,
+                    entry: "components/Picker.tsx".to_string(),
                 },
                 reads: None,
             },

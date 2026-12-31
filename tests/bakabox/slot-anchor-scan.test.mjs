@@ -249,6 +249,43 @@ test('a projection that fails against parsed JSON blanks, exactly as SSR does', 
 // same: an unwritten topic's value is EMPTY BYTES, which are not JSON. A
 // projecting holder must keep what the server rendered rather than blank
 // itself while waiting for the first real value.
+test('text around a shared value is painted whole, defaults and all', () => {
+  const cases = [
+    [['now ', { p: '' }], '7', 'now 7'],
+    [['now ', { p: '' }], 'null', 'now '],
+    [['now ', { p: '' }], 'false', 'now '],
+    [['all ', { p: '' }], '["a","b"]', 'all ab'],
+    [[{ p: '', or: 0 }], '0', '0'],
+    [[{ p: '', or: 'none' }], '""', 'none'],
+    [[{ p: '', nn: 'none' }], '0', '0'],
+    [[{ p: '', nn: 'none' }], 'null', 'none'],
+    [[{ p: 'done' }, ' of ', { p: 'all.n' }], '{"done":2,"all":{"n":5}}', '2 of 5'],
+    [[{ p: 'done' }, ' of ', { p: 'all.n' }], '3', ' of '],
+    // A topic nobody has written yet: the server's text stays.
+    [['now ', { p: '' }], '', 'from the server'],
+  ];
+  for (const [parts, value, expected] of cases) {
+    const doc = new FakeDocument();
+    const p = mountScalar(doc, 't', 'from the server');
+    p.setAttribute('data-albedo-slot-text', JSON.stringify(parts));
+    const bakabox = new Bakabox({ document: doc });
+    bakabox.scanSlotAnchors();
+    bakabox.applyInstruction({ op: 'SlotSet', slotId: topicSlotId('t'), value: enc(value) });
+    assert.equal(p.textContent, expected, `${JSON.stringify(parts)} with ${value}`);
+  }
+});
+
+test('text an island draws is left to the island', () => {
+  const doc = new FakeDocument();
+  const p = mountScalar(doc, 't', 'now 1');
+  p.setAttribute('data-albedo-slot-text', JSON.stringify(['now ', { p: '' }]));
+  p.closest = (selector) => (selector === '[data-albedo-island]' ? p : null);
+  const bakabox = new Bakabox({ document: doc });
+  bakabox.scanSlotAnchors();
+  bakabox.applyInstruction({ op: 'SlotSet', slotId: topicSlotId('t'), value: enc('7') });
+  assert.equal(p.textContent, 'now 1');
+});
+
 test('non-JSON bytes leave a projecting holder alone, and paint a bare one verbatim', () => {
   const doc = new FakeDocument();
   const projecting = mountScalar(doc, 'a', 'ok', 'state');

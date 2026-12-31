@@ -23,13 +23,21 @@
 pub mod actions;
 pub mod column_reads;
 pub mod css_modules;
+/// What JSX lowers to a call of, in the server's engine and in an island.
+///
+/// Not `h`: an app has its own `h` (an hour, a height, a handler), and in the
+/// scope of that one the page's tags called it. Both runtimes define this one.
+pub const JSX_FACTORY: &str = "__albedo_h";
+
 pub mod events;
 pub mod form;
 pub mod hooks;
 pub mod host_templates;
 pub mod image;
+pub mod island_refs;
 pub mod layout_providers;
 pub mod link;
+pub mod server_code;
 pub mod shared_slot_lists;
 pub mod shared_slots;
 pub mod stable_ids;
@@ -39,7 +47,8 @@ pub mod workflow;
 pub use actions::{extract_action_declarations, ActionDeclaration, ActionExtractError};
 pub use css_modules::{is_css_module_path, scope_module_css, ScopedCssModule};
 pub use events::{
-    collect_free_idents_in_handler_body, extract_handlers_in_function, HandlerBody, HandlerExtract,
+    collect_free_idents_in_handler_body, extract_handlers_in_function, names_declared_in,
+    unconnected_events, HandlerBody, HandlerExtract,
 };
 pub use form::{
     allocate_field_error_id, allocate_form_action_id, allocate_form_ok_id,

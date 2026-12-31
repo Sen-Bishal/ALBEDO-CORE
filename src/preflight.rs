@@ -27,6 +27,8 @@
 //! | [`route_default_exports`] | a route with no `export default` served only the layout |
 //! | [`layout_request_reads`] | a layout reading `params`/`user` rendered `undefined` for everyone |
 //! | [`form_actions`] | a `<form action="action:…">` naming nothing was a dead end at click time |
+//! | [`server_events`] | a click that runs on the server and reads a prop answered 500, and nothing moved |
+//! | [`browser_actions`] | an island that called an action never woke up |
 //! | [`npm_imports`] | an uninstalled package dropped the route's content |
 //! | [`deferred_module_loads`] | a `require("…")` shipped verbatim and threw in the browser |
 //! | [`portable_module_paths`] | every artifact keyed on this machine's own paths, so a build served nowhere else |
@@ -144,6 +146,66 @@ pub fn assembled_action_targets(compiled: &CompiledProject) -> Option<Failure> {
     (!problems.is_empty()).then(|| Failure {
         heading: "a form's `action:` target must be written whole, or the page's `auth` \
                   cannot be applied to it"
+            .to_string(),
+        problems,
+    })
+}
+
+/// An event handler that runs on the server and reads what only the drawn
+/// component had, or that is written where it is never connected.
+///
+/// Refused rather than sent along with the click: what comes back from a browser
+/// is the browser's word, so a handler reading its own prop would trust a value
+/// any visitor can change. A form says so in its shape.
+#[must_use]
+pub fn server_events(
+    compiled: &CompiledProject,
+    manifest: Option<&RenderManifestV2>,
+) -> Option<Failure> {
+    let mut problems: Vec<String> = manifest?
+        .components
+        .iter()
+        .filter(|component| component.tier == crate::manifest::schema::Tier::B)
+        .flat_map(|component| {
+            compiled.server_event_problems(&component.module_path, &component.name)
+        })
+        .collect();
+    problems.sort();
+    problems.dedup();
+    (!problems.is_empty()).then(|| Failure {
+        heading: "these handlers run on the server, which does not have what they read. There a \
+                  handler has state from `useState`, imports, module constants and `user`. For a \
+                  topic's current value write `broadcast(topic, (now) => …)`; send anything else \
+                  with a form, `<form action=\"action:NAME\">` and a hidden `<input name value>`, \
+                  and check it in the action"
+            .to_string(),
+        problems,
+    })
+}
+
+/// An action used as a value by a component that runs in the browser.
+///
+/// It reads like a call to the server, and there is none: the browser has no
+/// action, so the component stopped before it drew anything.
+#[must_use]
+pub fn browser_actions(
+    compiled: &CompiledProject,
+    manifest: Option<&RenderManifestV2>,
+) -> Option<Failure> {
+    let mut problems: Vec<String> = manifest?
+        .components
+        .iter()
+        .filter(|component| component.tier == crate::manifest::schema::Tier::C)
+        .flat_map(|component| {
+            compiled.actions_used_in_browser(&component.module_path, &component.name)
+        })
+        .collect();
+    problems.sort();
+    problems.dedup();
+    (!problems.is_empty()).then(|| Failure {
+        heading: "these components run in the browser, and an action runs on the server. Post a \
+                  form to it, `<form action=\"action:NAME\" method=\"POST\">`, or `fetch` an \
+                  endpoint in `routes/api`"
             .to_string(),
         problems,
     })
@@ -394,7 +456,8 @@ pub fn layout_request_reads(compiled: &CompiledProject) -> Option<Failure> {
         heading:
             "a layout cannot read `params`, `query`, `user`, `cookies` or `accessToken()` — it is \
                   rendered once per route at build time, before any request exists, so there is \
-                  no visitor to read them from. Read it in the page, which is rendered per request"
+                  no visitor to read them from. Read `user` or a cookie in a component the layout \
+                  draws, and the rest in the page: both are rendered per request"
                 .to_string(),
         problems: found
             .iter()
@@ -469,6 +532,8 @@ pub fn run(
         route_default_exports(compiled, served),
         layout_request_reads(compiled),
         form_actions(compiled),
+        server_events(compiled, manifest),
+        browser_actions(compiled, manifest),
         assembled_action_targets(compiled),
         literal_topics(compiled),
         middleware(compiled),

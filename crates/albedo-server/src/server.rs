@@ -1192,7 +1192,7 @@ impl AlbedoServerBuilder {
         self
     }
 
-    pub fn build(self) -> Result<AlbedoServer, RuntimeError> {
+    pub fn build(mut self) -> Result<AlbedoServer, RuntimeError> {
         if let Some(error) = self.action_engine_pool_error {
             return Err(RuntimeError::ServerStartup(error.to_string()));
         }
@@ -1633,6 +1633,16 @@ impl AlbedoServerBuilder {
                         .push(&route.auth);
                 }
             }
+            // A handler belongs to an element, so one that no page draws has no
+            // page to say who may run it, and nobody has the button. It answered
+            // anyone who could work out its id; now there is nothing there.
+            if let Some(project) = self.reactive_project.as_ref() {
+                for proxy_id in project.inline_handler_ids() {
+                    if !handler_pages.contains_key(&proxy_id) {
+                        self.action_handlers.remove(&proxy_id);
+                    }
+                }
+            }
             for (proxy_id, pages) in handler_pages {
                 let gate =
                     dom_render_compiler::manifest::schema::RouteAuth::loosest(pages.into_iter());
@@ -2050,6 +2060,26 @@ impl AlbedoServer {
     /// page-render path mints tokens on its own.
     pub fn csrf_registry(&self) -> Arc<CsrfRegistry> {
         self.state.world().csrf.clone()
+    }
+
+    /// Every script and stylesheet this build made for its islands, by URL.
+    pub(crate) fn island_urls(&self) -> Vec<String> {
+        let world = self.state.world();
+        let mut urls: Vec<String> = world
+            .island_assets
+            .keys()
+            .cloned()
+            .chain(
+                world
+                    .npm_chunks
+                    .chunks()
+                    .iter()
+                    .map(|chunk| chunk.url.clone()),
+            )
+            .collect();
+        urls.sort();
+        urls.dedup();
+        urls
     }
 
     /// Phase M.1 · access the dev error overlay registry. `None`
@@ -2787,7 +2817,19 @@ pub(crate) async fn serve_connections(
         tokio::spawn(async move {
             match acceptor {
                 None => {
-                    serve_one(TokioIo::new(stream), false, router, peer, timeouts, watcher).await;
+                    let scheme = Scheme {
+                        tls: false,
+                        h2: false,
+                    };
+                    serve_one(
+                        TokioIo::new(stream),
+                        scheme,
+                        router,
+                        peer,
+                        timeouts,
+                        watcher,
+                    )
+                    .await;
                 }
                 Some(acceptor) => {
                     let tls_stream =
@@ -2807,7 +2849,7 @@ pub(crate) async fn serve_connections(
                     let h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
                     serve_one(
                         TokioIo::new(tls_stream),
-                        h2,
+                        Scheme { tls: true, h2 },
                         router,
                         peer,
                         timeouts,
@@ -2867,10 +2909,52 @@ pub(crate) fn join_cookie_fields(headers: &mut axum::http::HeaderMap) {
     }
 }
 
+/// One year, for this host only. No `includeSubDomains`: this server cannot
+/// know whether the other names under the domain speak HTTPS.
+const HSTS: &str = "max-age=31536000";
+
+/// T-0096 · whether an HTTPS answer may tell the browser to use HTTPS for this
+/// host from now on.
+///
+/// Only for a name visited on the default port. A browser keeps the rule for the
+/// whole host, whatever the port, and moves plain-HTTP visits to port 443: sent
+/// from `https://example.com:8443` it would break a site on
+/// `http://example.com` that this server knows nothing about, and sent from
+/// `localhost` it would break every other project on the machine, for a year. A
+/// browser ignores the header for an IP address, so none is sent for one.
+fn may_pin_https<B>(request: &Request<B>) -> bool {
+    // HTTP/2 names the host in the URI, HTTP/1 in `host`.
+    let host = request.uri().authority().cloned().or_else(|| {
+        request
+            .headers()
+            .get(axum::http::header::HOST)?
+            .to_str()
+            .ok()?
+            .parse::<axum::http::uri::Authority>()
+            .ok()
+    });
+    let Some(host) = host else { return false };
+    if host.port_u16().is_some_and(|port| port != 443) {
+        return false;
+    }
+    let name = host.host().trim_end_matches('.').to_ascii_lowercase();
+    let local = name == "localhost" || name.ends_with(".localhost");
+    !name.is_empty() && !local && !name.starts_with('[') && name.parse::<IpAddr>().is_err()
+}
+
+/// How a connection arrived.
+#[derive(Clone, Copy)]
+struct Scheme {
+    /// This process ended the TLS itself.
+    tls: bool,
+    /// The client agreed on `h2`.
+    h2: bool,
+}
+
 /// One accepted connection, served to its end.
 async fn serve_one<I>(
     io: I,
-    h2: bool,
+    Scheme { tls, h2 }: Scheme,
     router: axum::Router,
     peer: SocketAddr,
     timeouts: ConnTimeouts,
@@ -2889,8 +2973,19 @@ async fn serve_one<I>(
             .insert(axum::extract::ConnectInfo(peer));
         // T-0074 · an HTTP/2 browser's cookies arrive one field each.
         join_cookie_fields(request.headers_mut());
+        let pin_https = tls && may_pin_https(&request);
         let mut router = router.clone();
-        async move { tower::Service::call(&mut router, request).await }
+        async move {
+            let mut response = tower::Service::call(&mut router, request).await?;
+            if pin_https {
+                // An app that sets its own policy keeps it.
+                response
+                    .headers_mut()
+                    .entry(axum::http::header::STRICT_TRANSPORT_SECURITY)
+                    .or_insert(axum::http::HeaderValue::from_static(HSTS));
+            }
+            Ok::<_, std::convert::Infallible>(response)
+        }
     });
 
     // The builder has to outlive the connection future it produces, so it gets
@@ -3105,11 +3200,7 @@ async fn not_found_page(
             );
         }
     }
-    let mut response = builtin_page(path);
-    if method == HttpMethod::Head {
-        *response.body_mut() = Body::empty();
-    }
-    response
+    builtin_page(path)
 }
 
 /// The origin this request arrived at, for telling a same-site request from a
@@ -3727,6 +3818,8 @@ async fn dispatch_routed(
     // the static fallback index.html). Fires BEFORE the
     // public-assets dispatch so a user's `public/runtime.js`
     // doesn't accidentally hijack the framework path.
+    // HEAD is answered as GET is, body and all. The HTTP layer drops the body once
+    // it has read its length: emptied here, a file said `content-length: 0`.
     if matches!(method, HttpMethod::Get | HttpMethod::Head) {
         // Tier C · Phase 2 — a content-hashed npm chunk. Checked with the other
         // framework assets, and before `public/`, so nothing a user drops in
@@ -3751,10 +3844,6 @@ async fn dispatch_routed(
             ) {
                 return refusal;
             }
-            let mut response = response;
-            if method == HttpMethod::Head {
-                *response.body_mut() = Body::empty();
-            }
             return response;
         }
         if let Some(response) = crate::handlers::albedo_assets::dispatch_albedo_asset(path.as_str())
@@ -3771,10 +3860,6 @@ async fn dispatch_routed(
                 rationed,
             ) {
                 return refusal;
-            }
-            let mut response = response;
-            if method == HttpMethod::Head {
-                *response.body_mut() = Body::empty();
             }
             return response;
         }
@@ -3797,11 +3882,7 @@ async fn dispatch_routed(
                 ) {
                     return refusal;
                 }
-                let mut response = assets.respond(&file, request.uri().query()).await;
-                if method == HttpMethod::Head {
-                    *response.body_mut() = Body::empty();
-                }
-                return response;
+                return assets.respond(&file, request.uri().query()).await;
             }
         }
     }
@@ -4885,7 +4966,14 @@ mod tests {
             .expect("the fixture pair loads");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
         let addr = listener.local_addr().expect("addr");
-        let router = axum::Router::new().route("/", axum::routing::get(|| async { "served" }));
+        let router = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "served" }))
+            .route(
+                "/own",
+                axum::routing::get(|| async {
+                    ([("strict-transport-security", "max-age=60")], "served")
+                }),
+            );
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let timeouts = ConnTimeouts {
             handshake: Duration::from_millis(300),
@@ -4991,7 +5079,7 @@ mod tests {
             .await
             .expect("connects");
         let mut prompt = connector
-            .connect(localhost, tcp)
+            .connect(localhost.clone(), tcp)
             .await
             .expect("the handshake completes");
         prompt
@@ -5005,7 +5093,62 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(answer.contains("served"), "{answer}");
 
-        // Control: a client that agrees on `h2` through ALPN is served HTTP/2.
+        // T-0096 · a host visited on the default port is told to stay on HTTPS;
+        // `localhost`, another port and an address are not, and an app's own
+        // policy is kept.
+        for (path, host, expected) in [
+            ("/", "shop.example", Some(HSTS)),
+            ("/", "shop.example:443", Some(HSTS)),
+            ("/own", "shop.example", Some("max-age=60")),
+            ("/", "shop.example:8443", None),
+            ("/", "localhost", None),
+            ("/", "app.localhost", None),
+            ("/", "127.0.0.1", None),
+            ("/", "[::1]", None),
+        ] {
+            let tcp = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connects");
+            let mut stream = connector
+                .connect(localhost.clone(), tcp)
+                .await
+                .expect("the handshake completes");
+            stream
+                .write_all(
+                    format!("GET {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .expect("request sent");
+            let answer = until_closed(&mut stream, Duration::from_secs(5))
+                .await
+                .expect("answered");
+            let answer = String::from_utf8_lossy(&answer).to_string();
+            let sent: Vec<&str> = answer
+                .lines()
+                .filter_map(|line| line.strip_prefix("strict-transport-security: "))
+                .collect();
+            assert_eq!(
+                sent,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{host}{path}"
+            );
+        }
+
+        // Control: a client that agrees on `h2` through ALPN is served HTTP/2,
+        // where the host is in the URI.
+        let named = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .resolve("shop.example", addr)
+            .build()
+            .expect("client");
+        let off_port = named
+            .get(format!("https://shop.example:{}/", addr.port()))
+            .send()
+            .await
+            .expect("answered");
+        assert_eq!(off_port.version(), reqwest::Version::HTTP_2);
+        assert!(!off_port.headers().contains_key("strict-transport-security"));
         let h2 = reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
             .build()
@@ -5019,6 +5162,19 @@ mod tests {
 
         let _ = stop.send(());
         let _ = server.await;
+    }
+
+    #[test]
+    fn an_http2_request_names_its_host_in_the_uri() {
+        for (uri, expected) in [
+            ("https://shop.example/", true),
+            ("https://shop.example:443/", true),
+            ("https://shop.example:8443/", false),
+            ("https://localhost/", false),
+        ] {
+            let request = Request::builder().uri(uri).body(()).expect("request");
+            assert_eq!(may_pin_https(&request), expected, "{uri}");
+        }
     }
 
     /// Everything the server sends on `stream` until it closes, or `None` if it
@@ -5113,7 +5269,7 @@ mod tests {
             .await
             .expect("connects");
         prompt
-            .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+            .write_all(b"GET / HTTP/1.1\r\nhost: shop.example\r\nconnection: close\r\n\r\n")
             .await
             .expect("writes");
         let answer = until_closed(&mut prompt, Duration::from_secs(5))
@@ -5122,6 +5278,9 @@ mod tests {
         let answer = String::from_utf8_lossy(&answer);
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(answer.ends_with("served"), "{answer}");
+        // T-0096 · plain HTTP never says it: whether the visitor used HTTPS is
+        // the proxy's to know.
+        assert!(!answer.contains("strict-transport-security"), "{answer}");
 
         let _ = stop.send(());
         let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
@@ -5585,7 +5744,7 @@ mod tests {
             .headers()
             .get("allow")
             .and_then(|value| value.to_str().ok());
-        assert_eq!(allow, Some("GET"));
+        assert_eq!(allow, Some("GET, HEAD"));
     }
 
     struct DenyAllAuth;
@@ -5999,7 +6158,7 @@ mod tests {
             .headers()
             .get("allow")
             .and_then(|v| v.to_str().ok());
-        assert_eq!(allow, Some("GET"));
+        assert_eq!(allow, Some("GET, HEAD"));
     }
 
     // ── Phase G — action route tests ──────────────────────────────────

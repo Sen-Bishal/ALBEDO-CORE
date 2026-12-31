@@ -15,10 +15,15 @@
 //! would be a second renderer, free to drift from the one visitors actually
 //! get, and the drift would show up only on a host nobody here is watching.
 //!
-//! The one byte-level change is the CSRF bootstrap. `serve` mints a token per
+//! Two values in the page's data block change. `serve` mints a CSRF token per
 //! visitor session; a file is served to every visitor, and the registry that
 //! token belongs to dies with this process — so the export writes it empty,
-//! which is also what makes two exports of one build byte-identical.
+//! which is also what makes two exports of one build byte-identical. And a page
+//! with an island says it is live, so that the server can reach the island: on a
+//! static host nothing answers, and the browser would ask again forever.
+//!
+//! An island keeps its state in the browser, so a page of them is a file like any
+//! other, with the scripts the build made for them beside it.
 //!
 //! ## What cannot be a file is refused by name — all of it, before a byte lands
 //!
@@ -28,8 +33,8 @@
 //! * a dynamic segment (`/room/[id]`) — nothing lists the values it takes;
 //! * `export const auth = "required"` — nothing can check who is asking;
 //! * a form bound to an action — nothing receives the POST;
-//! * a route that opens the live lane — Tier-B/C components, shared-slot topics (the server's own
-//!   `route_needs_live_lane` decides);
+//! * a component drawn on each request, or a topic: the server's to compute and to change;
+//! * an island that is given `user` or the query string;
 //! * an app that declares `auth` or `sources`, or has a `src/middleware.ts`.
 //!
 //! Partial exports are refused too. Shipping the routes that happen to work
@@ -39,7 +44,9 @@
 
 use crate::boot::{boot_production_server, ProductionServerOptions};
 use crate::handlers::albedo_assets::EMBEDDED_ASSET_PATHS;
-use crate::handlers::streaming::{page_data_csrf_field, route_needs_live_lane};
+use crate::handlers::streaming::{
+    page_data_csrf_field, PAGE_DATA_ELEMENT_ID, PAGE_DATA_LIVE, PAGE_DATA_NOT_LIVE,
+};
 use crate::render::csrf::ALBEDO_SESSION_COOKIE;
 use crate::renderer_runtime::RENDER_MANIFEST_FILENAME;
 use crate::server::AlbedoServer;
@@ -380,41 +387,49 @@ fn route_reasons(route: &RouteManifest) -> Vec<String> {
         ));
     }
 
-    // The server's own answer to "does this page open the live lane" — the
-    // same function that stamps `__ALBEDO_LIVE__` into it. A page that opens the
-    // lane on a static host retries `/_albedo/patches` against a 404 forever.
-    if route_needs_live_lane(route) {
-        let mut why = Vec::new();
-        if !route.tier_b.is_empty() {
-            why.push(format!(
-                "renders per request: {}",
-                listed(route.tier_b.iter().map(|node| node.component_id.clone()))
-            ));
-        }
-        if !route.tier_c.is_empty() {
-            why.push(format!(
-                "islands: {}",
-                listed(route.tier_c.iter().map(|node| node.component_id.clone()))
-            ));
-        }
-        if !route.shared_slot_topics.is_empty() {
-            why.push(format!(
-                "live topic(s) {}",
-                listed(route.shared_slot_topics.iter().cloned())
-            ));
-        }
-        reasons.push(format!(
-            "needs the server's live lane ({})",
-            if why.is_empty() {
-                "the server says so".to_string()
-            } else {
-                why.join("; ")
-            }
+    // What the server draws on each request, or changes under an open page. An
+    // island is neither: its state is the browser's.
+    let mut why = Vec::new();
+    if !route.tier_b.is_empty() {
+        why.push(format!(
+            "renders per request: {}",
+            listed(route.tier_b.iter().map(|node| node.component_id.clone()))
         ));
+    }
+    let topics: BTreeSet<&String> = route
+        .shared_slot_topics
+        .iter()
+        .chain(&route.react.topics)
+        .collect();
+    if !topics.is_empty() {
+        why.push(format!(
+            "live topic(s) {}",
+            listed(topics.into_iter().cloned())
+        ));
+    }
+    if !why.is_empty() {
+        reasons.push(format!("needs the server's live lane ({})", why.join("; ")));
+    }
+    // `params` alone is a route of fixed segments being given an empty object;
+    // one with a segment is refused above.
+    for node in &route.tier_c {
+        let given: Vec<String> = node
+            .dynamic_prop_keys
+            .iter()
+            .filter(|key| *key != "params")
+            .cloned()
+            .collect();
+        if !given.is_empty() {
+            reasons.push(format!(
+                "`{}` is given {} — a file is the same for every visitor and every URL",
+                node.component_id,
+                listed(given.into_iter())
+            ));
+        }
     }
     // Declared external data resolves on the server at request time whether or
     // not it also opens a lane.
-    if !route.shared_slot_sources.is_empty() {
+    if !route.shared_slot_sources.is_empty() || !route.react.sources.is_empty() {
         reasons.push("reads a declared external source at request time".to_string());
     }
     reasons
@@ -480,8 +495,13 @@ async fn render_through_server(
     let live_bootstrap = page_data_csrf_field(&token);
     let blank_bootstrap = page_data_csrf_field("");
 
-    let mut assets = Vec::with_capacity(EMBEDDED_ASSET_PATHS.len());
-    for &url in EMBEDDED_ASSET_PATHS {
+    let urls: Vec<String> = EMBEDDED_ASSET_PATHS
+        .iter()
+        .map(ToString::to_string)
+        .chain(server.island_urls())
+        .collect();
+    let mut assets = Vec::with_capacity(urls.len());
+    for url in &urls {
         let fetched = fetch(&router, url, &cookie)
             .await
             .map_err(ExportError::Failed)?;
@@ -491,9 +511,9 @@ async fn render_through_server(
                 fetched.status
             )));
         }
-        assets.push((url.to_string(), fetched.body));
+        assets.push((url.clone(), fetched.body));
     }
-    let asset_urls: BTreeSet<&str> = EMBEDDED_ASSET_PATHS.iter().copied().collect();
+    let asset_urls: BTreeSet<&str> = urls.iter().map(String::as_str).collect();
 
     let mut pages = Vec::with_capacity(routes.len());
     let mut refusals = Vec::new();
@@ -526,6 +546,7 @@ async fn render_through_server(
             String::new()
         };
         let html = html.replacen(&live_bootstrap, &blank_bootstrap, 1);
+        let html = not_live(html);
         if html.contains(&token) {
             reasons.push(
                 "carries a form bound to an action (its hidden `_csrf` input was filled) — \
@@ -550,6 +571,23 @@ async fn render_through_server(
     }
 
     Ok((Rendered { pages, assets }, refusals))
+}
+
+/// The page with its data block saying it is not live. Only the block: the same
+/// text in the page's prose is the author's.
+fn not_live(mut html: String) -> String {
+    let marker = format!("id=\"{PAGE_DATA_ELEMENT_ID}\">");
+    let Some(start) = html.find(&marker).map(|at| at + marker.len()) else {
+        return html;
+    };
+    let end = html[start..]
+        .find("</script>")
+        .map_or(html.len(), |at| start + at);
+    if let Some(at) = html[start..end].find(PAGE_DATA_LIVE) {
+        let at = start + at;
+        html.replace_range(at..at + PAGE_DATA_LIVE.len(), PAGE_DATA_NOT_LIVE);
+    }
+    html
 }
 
 struct Fetched {
@@ -867,6 +905,18 @@ mod tests {
         assert!(text.contains("/dash: `export const auth"), "{text}");
         assert!(text.contains("action(s) `sign`"), "{text}");
         assert!(text.contains("live topic(s) `guestbook`"), "{text}");
+    }
+
+    /// The block, and nothing a page says about it.
+    #[test]
+    fn only_the_data_block_stops_being_live() {
+        let prose = "<p>\"live\":true</p>";
+        let page = |live: bool| {
+            format!("{prose}<script type=\"application/json\" id=\"{PAGE_DATA_ELEMENT_ID}\">{{\"csrf\":\"\",\"live\":{live},\"v\":1}}</script>{prose}")
+        };
+        assert_eq!(not_live(page(true)), page(false));
+        assert_eq!(not_live(page(false)), page(false));
+        assert_eq!(not_live(prose.to_string()), prose);
     }
 
     #[test]

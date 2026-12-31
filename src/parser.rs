@@ -1844,7 +1844,7 @@ fn is_hook_call(name: &str) -> bool {
 /// effect-only component (no `on*` handler) would be read as a passive-hook
 /// component and mis-tiered to Tier B (server-only), silently dropping the
 /// effect on the serve path.
-fn is_effect_hook_call(name: &str) -> bool {
+pub(crate) fn is_effect_hook_call(name: &str) -> bool {
     matches!(
         name.trim(),
         "useEffect" | "useLayoutEffect" | "useInsertionEffect"

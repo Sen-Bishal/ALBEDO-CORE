@@ -222,7 +222,6 @@ export default function Counter() { const [n] = useReducer((s: number) => s, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "T-0149: repeated instances of one island collapse at build time (pre-existing; the 17 Nov release does the same)"]
 async fn repeated_island_descriptors_keep_document_order_across_requests_and_restart() {
     let app = app(true);
     write(

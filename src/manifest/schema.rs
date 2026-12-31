@@ -396,7 +396,8 @@ pub struct MetaTag {
     pub content: String,
 }
 
-/// What a route gives the React islands on it.
+/// What a route gives the islands on it: the layouts' providers to those that run
+/// on React, and what they read live to every one the browser runs.
 ///
 /// The reads are a subset of the route's own ([`RouteManifest::shared_slot_topics`]
 /// and its neighbours): those a component drawn inside an island makes. The
@@ -433,7 +434,7 @@ impl ReactRoute {
 }
 
 impl SourceTopicSpec {
-    /// What a React island's bundle calls this read by: the read itself, which
+    /// What an island's script calls this read by: the read itself, which
     /// two components spelling it alike share. See
     /// [`crate::transforms::shared_slots::TopicSpec::lookup_key`].
     #[must_use]
@@ -585,6 +586,11 @@ pub struct TierBNode {
     /// field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component_key: Option<u64>,
+    /// Markup the page put between this use's tags, or in one of its props, by
+    /// prop. It is the page's output and not data, so it is put back into what
+    /// the component draws instead of being handed over as a string.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub passed_markup: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -607,6 +613,11 @@ pub struct TierCNode {
     /// falls back to full A3 hydration, where its effect actually runs.
     #[serde(default)]
     pub side_effects: bool,
+    /// It, or something it draws, reads a shared value. Such an island is drawn
+    /// on every request and follows the value in the browser, so it hydrates
+    /// too: a binding knows nothing of values that are not the island's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_live: bool,
     /// The request-scoped props this island reads itself — `params` for a
     /// `[slug]` route component, `user` for one that names the principal —
     /// resolved per request exactly as [`TierBNode::dynamic_prop_keys`] is.
@@ -620,6 +631,12 @@ pub struct TierCNode {
     /// byte-identical to one written before the field existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_prop_keys: Vec<String>,
+    /// The route draws this component more than once, or may: two uses, or one
+    /// inside a `map` of a page drawn per request. Such an island is hydrated,
+    /// each copy from the props on its own root. Binding mode finds elements and
+    /// state by ids the copies share, so only the first would answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeated: bool,
 }
 
 /// AUTH § 4 · whether a **page route** may be rendered for an anonymous request.

@@ -11,6 +11,7 @@ use axum::http::{header, HeaderValue, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use dom_render_compiler::ir::opcode::InternTableKind;
+use dom_render_compiler::manifest::holes::replace_holes;
 use dom_render_compiler::manifest::schema::{
     Admission, HydrationMode, RenderManifestV2, RouteManifest, TierBNode,
 };
@@ -528,7 +529,12 @@ async fn serve_manifest_route(
             None => (dom_render_compiler::runtime::SessionId::random(), true),
         };
 
-    if negotiated_transport == NegotiatedTransport::WebTransport {
+    // HEAD asks what a visit would be answered, and changes nothing: no live
+    // session is fed, a form's feedback stays for the visit it belongs to, and
+    // the body below is a lazy stream that is dropped unread, so nothing renders.
+    let head = req.method() == axum::http::Method::HEAD;
+
+    if !head && negotiated_transport == NegotiatedTransport::WebTransport {
         if let Some(session_id) = maybe_webtransport_session_id(&req) {
             // R1b · bind (or check) the session's identity before the bridge
             // touches anything keyed by its UUID. A refusal falls back to
@@ -582,7 +588,11 @@ async fn serve_manifest_route(
     // `forms::FormFeedback`). Read here, painted by the fill pass, and expired on
     // this response whether or not this page was the one it was issued for —
     // feedback is one-shot.
-    let feedback = crate::forms::FormFeedback::read(req.headers());
+    let feedback = if head {
+        None
+    } else {
+        crate::forms::FormFeedback::read(req.headers())
+    };
     let expire_feedback = feedback.is_some();
 
     let render_errors = req
@@ -1286,12 +1296,19 @@ fn fill_server_placeholders(
 /// data-albedo-tier="c"></div>`) with the island's marked SSR HTML, so every
 /// island — whichever renderer emitted its hole — converges on identical served
 /// markup carrying the `data-albedo-island` marker the client hydrates against.
-fn replace_island_placeholders(mut html: String, placeholders: &[(String, String)]) -> String {
-    for (placeholder_id, marked_html) in placeholders {
-        let empty = format!("<div id=\"{placeholder_id}\" data-albedo-tier=\"c\"></div>");
-        html = html.replace(&empty, marked_html);
+///
+/// Whatever a place still carries goes with it: an `error.tsx` is drawn per
+/// request and its islands are filled only here.
+fn replace_island_placeholders(html: String, placeholders: &[(String, String)]) -> String {
+    if placeholders.is_empty() {
+        return html;
     }
-    html
+    replace_holes(&html, |hole| {
+        placeholders
+            .iter()
+            .find(|(id, _)| hole.tier == 'c' && *id == hole.placeholder_id)
+            .map(|(_, marked)| marked.clone())
+    })
 }
 
 /// Seed each Tier-B placeholder with the HTML the **build** already rendered
@@ -1330,19 +1347,24 @@ fn replace_island_placeholders(mut html: String, placeholders: &[(String, String
 ///
 /// A node painted here ships no inject (see pass 2 in `build_stream`), so this
 /// is the only thing that writes it.
-fn paint_tier_b_placeholders(
-    mut html: String,
-    painted: &HashMap<String, InjectionChunk>,
-) -> String {
-    for (placeholder_id, chunk) in painted {
-        let empty = format!("<div id=\"{placeholder_id}\" data-albedo-tier=\"b\"></div>");
+fn paint_tier_b_placeholders(html: String, painted: &HashMap<String, InjectionChunk>) -> String {
+    if painted.is_empty() {
+        return html;
+    }
+    replace_holes(&html, |hole| {
         // `clone` because the map is borrowed and the chunk owns its markup;
         // one clone per Tier-B node per request, against a render that just
         // executed a component.
-        let markup = chunk.clone().into_painted_markup();
-        html = html.replace(&empty, &markup);
-    }
-    html
+        let chunk = painted
+            .get(&hole.placeholder_id)
+            .filter(|_| hole.tier == 'b')?;
+        // Markup the page handed to this component can hold another one. No
+        // hole can be inside itself, so this ends.
+        Some(paint_tier_b_placeholders(
+            chunk.clone().into_painted_markup(),
+            painted,
+        ))
+    })
 }
 
 /// Put the route's `loading.tsx` markup inside the placeholder of each node that
@@ -1895,6 +1917,11 @@ pub(crate) fn page_data_csrf_field(csrf_token: &str) -> String {
     )
 }
 
+/// The `"live"` member of the page data block, exactly as
+/// [`page_data_script`] serialises it, so the static export can switch it off.
+pub(crate) const PAGE_DATA_LIVE: &str = "\"live\":true";
+pub(crate) const PAGE_DATA_NOT_LIVE: &str = "\"live\":false";
+
 /// Does this route need the patches lane?
 ///
 /// **The single source of truth.** The client used to answer this itself by
@@ -2012,6 +2039,7 @@ mod tests {
             fallback_html: Some("<p>fallback</p>".to_string()),
             initial_html: None,
             initial_opcode_frame: Vec::new(),
+            passed_markup: std::collections::BTreeMap::new(),
         }
     }
 
@@ -2507,9 +2535,9 @@ mod tests {
     fn fill_server_placeholders_paints_carried_feedback_into_island_sinks() {
         use dom_render_compiler::transforms::form::{allocate_form_ok_id, form_ok_span};
 
-        let html = "<main><div id=\"i1\" data-albedo-tier=\"c\"></div></main>".to_string();
+        let html = "<main><div id=\"__c_1\" data-albedo-tier=\"c\"></div></main>".to_string();
         let fills = vec![(
-            "i1".to_string(),
+            "__c_1".to_string(),
             format!("<form>{}</form>", form_ok_span("join")),
         )];
         let feedback = [(

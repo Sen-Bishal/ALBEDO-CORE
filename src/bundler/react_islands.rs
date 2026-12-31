@@ -21,8 +21,8 @@ use crate::bundler::react_use::is_react_specifier;
 use crate::runtime::confinement::RecordLibrary;
 use crate::runtime::engine::stable_source_hash;
 use crate::runtime::quickjs_engine::{
-    island_record_helpers, npm_record_linker_script, resolve_relative_module, ReactIslandSsr,
-    REACT_LIVE_STORE,
+    island_record_helpers, npm_record_linker_script, resolve_relative_module, split_entry,
+    ReactIslandSsr, LIVE_STORE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -55,7 +55,7 @@ const REACT_BRIDGE: &str = include_str!("../../assets/albedo-react-bridge.js");
 #[must_use]
 pub fn build_react_runtime_script() -> String {
     format!(
-        "{linker}\n{records}\n{REACT_LIVE_STORE}\n(function() {{\n  if (typeof globalThis.process === 'undefined') {{\n    \
+        "{linker}\n{records}\n{LIVE_STORE}\n(function() {{\n  if (typeof globalThis.process === 'undefined') {{\n    \
          globalThis.process = Object.freeze({{ env: Object.freeze({{ NODE_ENV: '{env}' }}) }});\n  \
          }}\n  if (typeof globalThis.global === 'undefined') {{ globalThis.global = globalThis; }}\n\
          }})();\n{REACT_BRIDGE}",
@@ -86,7 +86,8 @@ struct ServerHalf {
 
 impl ReactIsland {
     /// The prefix `useId` gives this island's ids, on both sides.
-    fn id_prefix(component_id: u64) -> String {
+    #[must_use]
+    pub fn id_prefix(component_id: u64) -> String {
         format!("a{component_id:x}-")
     }
 
@@ -184,7 +185,35 @@ struct App<'a> {
     react_key: String,
     /// Modules layouts draw as providers.
     provides: &'a BTreeSet<String>,
+    /// The islands' entries.
+    islands: &'a BTreeSet<String>,
 }
+
+impl App<'_> {
+    /// The components of a file that are islands without being its default, each
+    /// exported for [`Self::component_module`] to reach.
+    fn exposed(&self, path: &str) -> String {
+        self.islands
+            .iter()
+            .filter_map(|island| match split_entry(island) {
+                (module, Some(name)) if module == path => Some(name),
+                _ => None,
+            })
+            .map(|name| format!("\nexport {{ {name} as {COMPONENT_EXPORT}{name} }};"))
+            .collect()
+    }
+
+    /// The module of an island that is not its file's default: a file of its own
+    /// whose default is that component, since an island mounts a default.
+    fn component_module(file: &str, name: &str) -> String {
+        let file = file.replace('\\', "/");
+        let file = file.rsplit('/').next().unwrap_or(&file);
+        format!("export {{ {COMPONENT_EXPORT}{name} as default }} from \"./{file}\";")
+    }
+}
+
+/// Before the name a file exports an island's component under.
+const COMPONENT_EXPORT: &str = "__albedo_component_";
 
 impl AppModules for App<'_> {
     fn provides(&self, path: &str) -> bool {
@@ -192,8 +221,13 @@ impl AppModules for App<'_> {
     }
 
     fn module(&self, path: &str) -> Option<(String, String)> {
+        if let (file, Some(name)) = split_entry(path) {
+            return Some((app_key(path), Self::component_module(file, name)));
+        }
         let source = self.modules.get(path)?;
-        Some((app_key(path), with_link(source).into_owned()))
+        let mut source = with_link(source).into_owned();
+        source.push_str(&self.exposed(path));
+        Some((app_key(path), source))
     }
 
     fn resolve(&self, module: &str, specifier: &str) -> AppAnswer {
@@ -255,6 +289,7 @@ fn link(
         platform,
         react_key: package_key(project_root, REACT, &options).unwrap_or_default(),
         provides,
+        islands,
     };
     let mut linker = Linker::new(project_root, options, &app);
     let mut reasons = BTreeMap::new();
@@ -334,7 +369,7 @@ fn island_half(
     })
 }
 
-/// Build every React island of an app. `islands` are module paths; `modules` is
+/// Build every React island of an app. `islands` are their entries; `modules` is
 /// the whole app, keyed as import specifiers resolve.
 #[must_use]
 pub fn build_react_islands(

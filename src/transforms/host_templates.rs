@@ -48,8 +48,7 @@ use swc_ecma_ast::{
 };
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
-/// The JSX pragma. Must match `JsxOptions::pragma` in `quickjs_engine`'s transpile.
-const PRAGMA: &str = "h";
+use crate::transforms::JSX_FACTORY as PRAGMA;
 /// Module-level temporary holding the outermost tag's props while its attributes are read.
 const PROPS_TEMP: &str = "__albedo_hp";
 const STABLE_ID_FN: &str = crate::transforms::stable_ids::STABLE_ID_FN;

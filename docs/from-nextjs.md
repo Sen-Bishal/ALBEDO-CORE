@@ -26,7 +26,8 @@ If your data is with [Supabase](./supabase.md), [Firebase](./firebase.md) or
 | `next.config.js`, `NEXT_PUBLIC_…` | `albedo.config.ts` |
 
 A layout renders its own part of the page, without `<html>` and `<body>`. It is
-rendered once, when the app is built, so it cannot read who is signed in.
+rendered once, when the app is built, so it cannot read who is signed in. A component
+inside it can: one that takes `user`, or reads a cookie, is drawn for each visit.
 
 ## The calls
 
@@ -150,10 +151,12 @@ the value in the page and pass it to the component as a prop.
   Packages built on `fetch` work. A database driver that opens a socket does not;
   use the service's HTTP client.
 - **WebSockets in server code.** Open them in the browser, inside `useEffect`.
-- **The same interactive component twice on one page.** Not yet: only one copy
-  responds, and the copies can show each other's props. `map` over a list held in
-  `useState` inside one component instead; those copies each work. Components that
-  only display can be used as often as you like.
+- **Calling a server action from a browser component** (`onClick={() => save(id)}`,
+  `startTransition`). Post a form to it, or `fetch` an endpoint. The build refuses
+  the call by name.
+- **Server-drawn children inside a browser component**
+  (`<Panel><ServerPart /></Panel>`). They do not reach it from a page. Draw them
+  beside it, or pass text in a prop.
 
 ## An order that works
 

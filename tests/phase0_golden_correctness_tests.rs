@@ -286,9 +286,20 @@ fn test_static_slicer_dedup_does_not_double_count_inlined_tier_a_children() {
         .collect();
     assert_eq!(
         tier_b_ids,
-        vec!["Button"],
+        vec!["Button"; 3],
         "Button is the only Tier-B in the fixture and must remain in tier_b \
-         even though every Tier-A ancestor was deduped"
+         even though every Tier-A ancestor was deduped, once for each place the \
+         page has it"
+    );
+    let places: std::collections::BTreeSet<&str> = route
+        .tier_b
+        .iter()
+        .map(|n| n.placeholder_id.as_str())
+        .collect();
+    assert_eq!(
+        places.len(),
+        3,
+        "each use has a place of its own: {places:?}"
     );
 
     let body_open = route.shell.body_open.as_str();

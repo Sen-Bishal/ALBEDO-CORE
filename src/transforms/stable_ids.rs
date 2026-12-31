@@ -53,10 +53,11 @@
 //!   the sentinel and disagreed on every id after it, which is the worst version of this bug: it
 //!   looks fine in a diff of the opening markup.
 
-use swc_common::DUMMY_SP;
+use swc_common::{BytePos, Span, Spanned, DUMMY_SP};
 use swc_ecma_ast::{
-    CallExpr, Callee, Expr, ExprOrSpread, Ident, JSXAttr, JSXAttrName, JSXAttrOrSpread,
-    JSXAttrValue, JSXElement, JSXElementName, JSXExpr, JSXExprContainer, Lit, Module, Str,
+    CallExpr, Callee, Decl, DefaultDecl, ExportSpecifier, Expr, ExprOrSpread, Ident, JSXAttr,
+    JSXAttrName, JSXAttrOrSpread, JSXAttrValue, JSXElement, JSXElementName, JSXExpr,
+    JSXExprContainer, Lit, Module, ModuleDecl, ModuleExportName, ModuleItem, Pat, Stmt, Str,
 };
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
@@ -76,13 +77,114 @@ pub const STABLE_ID_FN: &str = "__albedo_stable_id";
 /// carries — that is the string the pure-Rust renderer hashes, and the ids only
 /// agree if both sides hash the same one.
 pub fn stamp_stable_ids(module: &mut Module, module_spec: &str) {
+    let owners = ElementOwners::of(module);
     module.visit_mut_with(&mut StableIdStamper {
         module_spec: module_spec.to_string(),
+        owners,
     });
+}
+
+/// Which component of a file each of its elements is written in.
+///
+/// A file can hold several components, and each is also drawn by itself: the
+/// build renders a live one alone to find the ids its values and clicks go to,
+/// while a request draws it inside a page, after whatever else of the file the
+/// page draws. One count for the whole file gave the second component of a page
+/// the first one's ids. So a component that is not the file's default counts its
+/// own elements, under [`Self::key`].
+///
+/// Read off the source, by both renderers, which is what keeps them agreeing.
+#[derive(Debug, Clone, Default)]
+pub struct ElementOwners(Vec<(Span, String)>);
+
+impl ElementOwners {
+    #[must_use]
+    pub fn of(module: &Module) -> Self {
+        let default = default_name(module);
+        let mut owners = Vec::new();
+        let mut own = |span: Span, name: &str| {
+            if crate::runtime::implied_default::is_component_name(name)
+                && default.as_deref() != Some(name)
+            {
+                owners.push((span, name.to_string()));
+            }
+        };
+        for item in &module.body {
+            let decl = match item {
+                ModuleItem::Stmt(Stmt::Decl(decl)) => decl,
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => &export.decl,
+                _ => continue,
+            };
+            match decl {
+                Decl::Fn(function) => own(function.function.span, function.ident.sym.as_ref()),
+                Decl::Class(class) => own(class.class.span, class.ident.sym.as_ref()),
+                Decl::Var(var) => {
+                    for declarator in &var.decls {
+                        if let (Pat::Ident(name), Some(init)) = (&declarator.name, &declarator.init)
+                        {
+                            own(init.span(), name.id.sym.as_ref());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self(owners)
+    }
+
+    /// What the ids of the elements written at `at` are counted under.
+    #[must_use]
+    pub fn key<'a>(&self, module_spec: &'a str, at: BytePos) -> std::borrow::Cow<'a, str> {
+        match self
+            .0
+            .iter()
+            .find(|(span, _)| span.lo <= at && at < span.hi)
+        {
+            Some((_, name)) => format!("{module_spec}#{name}").into(),
+            None => module_spec.into(),
+        }
+    }
+}
+
+/// The name of the module's default export, when it has one.
+fn default_name(module: &Module) -> Option<String> {
+    module.body.iter().find_map(|item| {
+        let ModuleItem::ModuleDecl(decl) = item else {
+            return None;
+        };
+        match decl {
+            ModuleDecl::ExportDefaultDecl(export) => match &export.decl {
+                DefaultDecl::Fn(function) => function.ident.as_ref(),
+                DefaultDecl::Class(class) => class.ident.as_ref(),
+                DefaultDecl::TsInterfaceDecl(_) => None,
+            }
+            .map(|ident| ident.sym.to_string()),
+            ModuleDecl::ExportDefaultExpr(export) => match &*export.expr {
+                Expr::Ident(ident) => Some(ident.sym.to_string()),
+                _ => None,
+            },
+            ModuleDecl::ExportNamed(named) if named.src.is_none() => named
+                .specifiers
+                .iter()
+                .find_map(|specifier| match specifier {
+                    ExportSpecifier::Named(named) => match (&named.orig, &named.exported) {
+                        (ModuleExportName::Ident(local), Some(ModuleExportName::Ident(as_)))
+                            if as_.sym.as_ref() == "default" =>
+                        {
+                            Some(local.sym.to_string())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }),
+            _ => None,
+        }
+    })
 }
 
 struct StableIdStamper {
     module_spec: String,
+    owners: ElementOwners,
 }
 
 impl VisitMut for StableIdStamper {
@@ -95,7 +197,8 @@ impl VisitMut for StableIdStamper {
         if has_albedo_id(el) {
             return;
         }
-        el.opening.attrs.push(stable_id_attr(&self.module_spec));
+        let key = self.owners.key(&self.module_spec, el.span.lo);
+        el.opening.attrs.push(stable_id_attr(&key));
     }
 }
 
@@ -212,13 +315,34 @@ mod tests {
 
     #[test]
     fn every_host_element_gets_an_id_call_keyed_to_its_module() {
-        let out = stamp(r#"const A = () => <div><button>go</button><span>x</span></div>;"#);
+        let out = stamp(
+            r#"const A = () => <div><button>go</button><span>x</span></div>; export default A;"#,
+        );
         assert_eq!(
             out.matches(r#"__albedo_stable_id("components/Charger.tsx")"#)
                 .count(),
             3,
             "div, button and span; got: {out}"
         );
+    }
+
+    /// Two live components of one file on one page: each is also drawn by itself
+    /// to find its ids, so neither may count the other's elements.
+    #[test]
+    fn a_component_beside_the_default_counts_its_own_elements() {
+        let out = stamp(
+            r#"const row = () => <li />;
+export function Named() { return <i />; }
+export default function A() { return <b />; }"#,
+        );
+        for (tag, key) in [
+            ("<li", "components/Charger.tsx"),
+            ("<i", "components/Charger.tsx#Named"),
+            ("<b", "components/Charger.tsx"),
+        ] {
+            let call = format!("{tag} data-albedo-id={{__albedo_stable_id(\"{key}\")}}");
+            assert!(out.contains(&call), "{tag} is not under {key}: {out}");
+        }
     }
 
     /// The ordering guarantee the whole approach rests on, asserted on the

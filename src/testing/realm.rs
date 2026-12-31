@@ -337,7 +337,7 @@ fn find_module(project_dir: &Path, base: &str) -> Option<String> {
     let has_extension = Path::new(base)
         .extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| MODULE_EXTENSIONS.contains(&ext));
+        .is_some_and(|ext| MODULE_EXTENSIONS.contains(&ext) || ext == "json");
     let mut candidates = Vec::new();
     if has_extension {
         candidates.push(base.to_string());
@@ -373,6 +373,13 @@ mod tests {
             Some("src/components/card/index.ts")
         );
         assert_eq!(find_module(dir.path(), "src/components/Missing"), None);
+        // Data is imported by its whole name, never guessed at.
+        std::fs::write(dir.path().join("src/components/rows.json"), "[]").unwrap();
+        assert_eq!(
+            find_module(dir.path(), "src/components/rows.json").as_deref(),
+            Some("src/components/rows.json")
+        );
+        assert_eq!(find_module(dir.path(), "src/components/rows"), None);
     }
 
     #[test]

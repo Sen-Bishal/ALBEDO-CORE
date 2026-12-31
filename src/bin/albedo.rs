@@ -7,12 +7,12 @@ use dom_render_compiler::bundler::BundlePlanOptions;
 use dom_render_compiler::dev_contract::{
     parse_dev_cli_args, resolve_dev_contract, ResolvedDevContract, DEV_CONFIG_TS,
 };
-use dom_render_compiler::manifest::schema::{RenderManifestV2, Tier};
+use dom_render_compiler::manifest::schema::{ComponentManifestEntry, RenderManifestV2, Tier};
 use dom_render_compiler::parser::ParsedComponent;
 use dom_render_compiler::scanner::{ProjectScanner, ScanFailure, ScanMode};
 use dom_render_compiler::types::TierReport;
 use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
@@ -966,7 +966,7 @@ fn measure_client_bytes(
         build_island_graph, store_island_graph, ClientIsland,
     };
     use dom_render_compiler::runtime::quickjs_engine::{
-        compile_client_island_module_with_npm, ClientNpmBindings,
+        compile_client_island_module_with_npm, entry_for_source, ClientNpmBindings,
     };
 
     // Tier C · Phase 2 — the same graph the serve path builds, from the same
@@ -974,17 +974,23 @@ fn measure_client_bytes(
     // Building it here (rather than measuring islands without npm and adding a
     // guess) is what keeps `albedo build`'s number equal to what a browser
     // downloads.
-    let islands: Vec<ClientIsland<'_>> = manifest
+    let entry_of = |component: &ComponentManifestEntry, source: &str| {
+        entry_for_source(&component.module_path, source, &component.name)
+    };
+    let entries: BTreeMap<String, &String> = manifest
         .components
         .iter()
         .filter(|component| component.tier == Tier::C)
         .filter_map(|component| {
-            module_sources
-                .get(&component.module_path)
-                .map(|source| ClientIsland {
-                    module_path: component.module_path.as_str(),
-                    source: source.as_str(),
-                })
+            let source = module_sources.get(&component.module_path)?;
+            Some((entry_of(component, source), source))
+        })
+        .collect();
+    let islands: Vec<ClientIsland<'_>> = entries
+        .iter()
+        .map(|(entry, source)| ClientIsland {
+            module_path: entry.as_str(),
+            source: source.as_str(),
         })
         .collect();
     let npm_graph = build_island_graph(project_root, &islands, module_sources);
@@ -1029,9 +1035,8 @@ fn measure_client_bytes(
             ));
             continue;
         };
-        if let Some(registration) =
-            npm_graph.react_registration(&component.module_path, component.id, &[], "")
-        {
+        let entry = entry_of(component, source);
+        if let Some(registration) = npm_graph.react_registration(&entry, component.id, &[], "") {
             // T-0147 · the descriptor rides in the route's payload now; its JSON
             // is what the page carries for it.
             let bytes = registration.to_string().len() as u64;
@@ -1040,12 +1045,12 @@ fn measure_client_bytes(
             continue;
         }
         match compile_client_island_module_with_npm(
-            &component.module_path,
+            &entry,
             source,
             component.id,
             module_sources,
             npm_graph
-                .bindings_for(&component.module_path)
+                .bindings_for(&entry)
                 .unwrap_or(&empty_npm_bindings),
         ) {
             Ok(iife) => {
@@ -3715,6 +3720,23 @@ fn run_prod_build_with_budget(
         }
     }
 
+    // A page with a hole in it is a failed build, not a finished one: it used to
+    // exit 0 beside the line that said a component was missing, and CI ships what
+    // exits 0. A layout without `<children />` still shows everything it has.
+    if show_tiers {
+        let missing: Vec<String> = manifest
+            .static_render_failures
+            .iter()
+            .filter(|failure| {
+                failure.kind
+                    != dom_render_compiler::manifest::schema::RenderFailureKind::LayoutWithoutChildren
+            })
+            .map(dom_render_compiler::manifest::schema::StaticRenderFailure::report_line)
+            .collect();
+        if !missing.is_empty() {
+            return Err(missing.join("\n  "));
+        }
+    }
     let boot_report_will_print_this = !show_tiers && !quiet;
     if !boot_report_will_print_this {
         for failure in &manifest.static_render_failures {

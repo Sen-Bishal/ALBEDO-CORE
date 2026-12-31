@@ -50,6 +50,7 @@ use crate::bundler::react_islands::{build_react_islands, ReactIsland};
 use crate::bundler::react_use::{is_react_specifier, react_modules, ModuleImports};
 use crate::runtime::confinement::RecordLibrary;
 use crate::runtime::engine::stable_source_hash;
+use crate::runtime::quickjs_engine::split_entry;
 use crate::runtime::quickjs_engine::{
     island_record_helpers, npm_record_linker_script, ClientNpmBinding, ClientNpmBindings,
     ReactIslandSsr,
@@ -190,7 +191,10 @@ pub fn build_browser_npm_runtime_script() -> String {
 /// One island's identity and source, as the graph builder needs it.
 #[derive(Debug, Clone)]
 pub struct ClientIsland<'a> {
-    /// The module path the island is registered under; also the bindings key.
+    /// The island's entry: its module path, with the component's name when that
+    /// is not the module's default
+    /// ([`entry_for_component`](crate::runtime::quickjs_engine::entry_for_component)).
+    /// The graph is asked about an island by it.
     pub module_path: &'a str,
     /// The island's TSX/TS source.
     pub source: &'a str,
@@ -539,12 +543,13 @@ fn reach_of(island: &ClientIsland<'_>, modules: &HashMap<String, String>) -> Isl
         modules: BTreeSet::new(),
         npm: BTreeMap::new(),
     };
-    let mut queue = vec![island.module_path.to_string()];
+    let (own, _) = split_entry(island.module_path);
+    let mut queue = vec![own.to_string()];
     while let Some(key) = queue.pop() {
         if !reach.modules.insert(key.clone()) {
             continue;
         }
-        let source = if key == island.module_path {
+        let source = if key == own {
             island.source
         } else {
             modules.get(&key).map(String::as_str).unwrap_or_default()

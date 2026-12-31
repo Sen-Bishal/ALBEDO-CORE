@@ -78,6 +78,7 @@ pub const EMBEDDED_ASSET_PATHS: &[&str] = &[
     "/_albedo/link-forms.js",
     "/_albedo/hydration.js",
     "/_albedo/client.js",
+    dom_render_compiler::runtime::quickjs_engine::LIVE_RUNTIME_URL,
     "/_albedo/wt-bootstrap.js",
     "/_albedo/phosphor.js",
     ISLAND_ROOTS_URL,
@@ -96,6 +97,7 @@ fn resolve_albedo_asset(path: &str) -> Option<&'static str> {
     static LINK_FORMS: OnceLock<String> = OnceLock::new();
     static HYDRATION: OnceLock<String> = OnceLock::new();
     static CLIENT: OnceLock<String> = OnceLock::new();
+    static LIVE: OnceLock<String> = OnceLock::new();
     static WT_BOOTSTRAP: OnceLock<String> = OnceLock::new();
     static PHOSPHOR: OnceLock<String> = OnceLock::new();
     static ISLAND_ROOTS: OnceLock<String> = OnceLock::new();
@@ -108,6 +110,14 @@ fn resolve_albedo_asset(path: &str) -> Option<&'static str> {
         "/_albedo/link-forms.js" => Some(minified(&LINK_FORMS, LINK_FORMS_JS)),
         "/_albedo/hydration.js" => Some(minified(&HYDRATION, HYDRATION_JS)),
         "/_albedo/client.js" => Some(minified(&CLIENT, CLIENT_JS)),
+        dom_render_compiler::runtime::quickjs_engine::LIVE_RUNTIME_URL => Some(
+            LIVE.get_or_init(|| {
+                dom_render_compiler::bundler::minify::minify_script(
+                    &dom_render_compiler::runtime::quickjs_engine::build_live_runtime_script(),
+                )
+            })
+            .as_str(),
+        ),
         "/_albedo/wt-bootstrap.js" => Some(minified(&WT_BOOTSTRAP, WT_BOOTSTRAP_JS)),
         "/_albedo/phosphor.js" => Some(minified(&PHOSPHOR, PHOSPHOR_JS)),
         ISLAND_ROOTS_URL => Some(minified(&ISLAND_ROOTS, ISLAND_ROOTS_JS)),

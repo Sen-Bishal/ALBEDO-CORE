@@ -120,6 +120,10 @@ pub struct Component {
     /// ([`crate::bundler::react_use`]), so its code runs in a browser.
     #[serde(default)]
     pub needs_react: bool,
+    /// The default export of its file: what the file is, when it is a page, a
+    /// layout or a boundary, whatever else it declares.
+    #[serde(default)]
+    pub is_default_export: bool,
 }
 
 impl Component {
@@ -148,6 +152,7 @@ impl Component {
             same_file_children: Vec::new(),
             load_only_dependencies: Vec::new(),
             needs_react: false,
+            is_default_export: false,
         }
     }
 

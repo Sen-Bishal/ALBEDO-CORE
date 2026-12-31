@@ -12,6 +12,7 @@ use super::engine::{
 };
 use crate::runtime::eval::component::fnv1a_32;
 use crate::runtime::web_api::{RandomStream, ReplayOrigin, WebPass};
+use crate::transforms::server_code::without_server_code;
 use rquickjs::{promise::MaybePromise, Context, Ctx, Function, Runtime};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -21,11 +22,11 @@ use std::sync::Arc;
 use std::time::Instant;
 use swc_common::{
     comments::SingleThreadedComments, sync::Lrc, FileName, Globals, Mark, SourceMap, Span, Spanned,
-    GLOBALS,
+    DUMMY_SP, GLOBALS,
 };
 use swc_ecma_ast::{
-    Decl, ExportSpecifier, ImportDecl, ImportSpecifier, Module, ModuleDecl, ModuleExportName,
-    ModuleItem, ObjectPatProp, Pat,
+    Decl, ExportSpecifier, Ident, ImportDecl, ImportSpecifier, Module, ModuleDecl,
+    ModuleExportName, ModuleItem, ObjectPatProp, Pat,
 };
 use swc_ecma_codegen::{text_writer::JsWriter, Config as CodegenConfig, Emitter};
 use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax};
@@ -72,6 +73,60 @@ use swc_ecma_transforms_typescript::strip_type;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 const MODULE_RECORD_FLAG: &str = "__albedo_is_module_record";
+/// On a bare function registered with the engine directly: the string it returns
+/// is markup. Never set on an app's own component.
+const RETURNS_MARKUP_FLAG: &str = "__albedo_returns_markup";
+/// Where a record keeps its file's components by name, exported or not.
+const COMPONENTS_KEY: &str = "__albedo_components";
+/// Between a file and the component of it a render draws.
+const COMPONENT_MARK: char = '#';
+
+/// The entry that draws `component` of `module`, for a component that is not
+/// the module's default export. A module's path alone draws the default.
+#[must_use]
+pub fn entry_for_component(module: &str, component: &str) -> String {
+    format!("{module}{COMPONENT_MARK}{component}")
+}
+
+/// [`entry_for_component`] when `component` is one `source` declares beside its
+/// default export, else the module itself. For a caller that holds a component's
+/// source and no project to ask ([`crate::runtime::ComponentProject::entry_for`]).
+#[must_use]
+pub fn entry_for_source(module: &str, source: &str, component: &str) -> String {
+    let parsed = crate::runtime::eval::expr::parse_module(source, Path::new(module));
+    match parsed {
+        Ok(parsed)
+            if parsed.functions.contains_key(component)
+                && parsed.default_export.as_deref() != Some(component) =>
+        {
+            entry_for_component(module, component)
+        }
+        _ => module.to_string(),
+    }
+}
+
+/// An entry's module, and the component of it that it names when that is not
+/// the default ([`entry_for_component`]).
+#[must_use]
+pub fn split_entry(entry: &str) -> (&str, Option<&str>) {
+    match entry.rsplit_once(COMPONENT_MARK) {
+        // A path may hold the mark too, and is no name.
+        Some((module, name))
+            if crate::runtime::implied_default::is_component_name(name)
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$')) =>
+        {
+            (module, Some(name))
+        }
+        _ => (entry, None),
+    }
+}
+
+/// The module of an entry, whichever component it draws.
+fn entry_module(entry: &str) -> &str {
+    split_entry(entry).0
+}
 pub(crate) const MODULE_MISSING_MARKER: &str = "__ALBEDO_MODULE_MISSING__:";
 
 /// Native stack, in bytes, JS on one engine may use before recursion is a
@@ -1741,6 +1796,7 @@ impl QuickJsEngine {
     /// Make sure the realm holds `entry`, which it may have left out.
     fn hold(&mut self, entry: &str) -> RuntimeResult<()> {
         self.ensure_initialized()?;
+        let entry = entry_module(entry);
         if self.ledger.get(entry).is_some() && !self.used.contains(entry) {
             self.used.insert(entry.to_string());
         }
@@ -2107,6 +2163,7 @@ fn build_prelude_fragments(bootstrap: &BootstrapPayload) -> Vec<PreludeFragment>
                 "{}
 {}
 {}
+{}
 {}",
                 WEB_GLOBALS,
                 // T-0088 · quickjs-ng installs `DOMException` only in a
@@ -2114,6 +2171,7 @@ fn build_prelude_fragments(bootstrap: &BootstrapPayload) -> Vec<PreludeFragment>
                 // every one. These replace all three, the same in every realm.
                 crate::runtime::web_api::WEB_API,
                 build_builtin_runtime_helpers_script(),
+                SLOT_TEXT_RULE,
                 crate::runtime::number_locale::build_number_locale_script()
             ),
         ),
@@ -2216,6 +2274,10 @@ globalThis.__ALBEDO_RENDER_COMPONENT = function(entry, propsJson, hostJson) {{
     // `__albedo_begin_id_scope`. The client re-derives the same pair at
     // hydration from the island descriptor's `module_path`, which is the same
     // string as `entry` (`hydration/payload.rs` compares them directly).
+    const __albedo_mark = entry.lastIndexOf('{COMPONENT_MARK}');
+    const __albedo_named = __albedo_mark > 0 && /^\p{{Lu}}[\p{{L}}\p{{N}}_$]*$/u.test(entry.slice(__albedo_mark + 1))
+      ? entry.slice(__albedo_mark + 1) : null;
+    const __albedo_file = __albedo_named === null ? entry : entry.slice(0, __albedo_mark);
     if (typeof globalThis.__albedo_begin_id_scope === 'function') {{
       globalThis.__albedo_begin_id_scope(entry);
     }}
@@ -2229,7 +2291,7 @@ globalThis.__ALBEDO_RENDER_COMPONENT = function(entry, propsJson, hostJson) {{
       globalThis.__albedo_reset_context();
     }}
     globalThis.__albedo_begin_async();
-    const __albedo_record = globalThis.__ALBEDO_MODULES[entry];
+    const __albedo_record = globalThis.__ALBEDO_MODULES[__albedo_file];
     const __albedo_has_own = Object.prototype.hasOwnProperty;
     const __albedo_is_record = function(candidate) {{
       return candidate !== null
@@ -2240,7 +2302,14 @@ globalThis.__ALBEDO_RENDER_COMPONENT = function(entry, propsJson, hostJson) {{
       throw new Error('{MODULE_MISSING_MARKER}' + entry);
     }}
     let __albedo_component = __albedo_record;
-    if (__albedo_is_record(__albedo_record)) {{
+    if (__albedo_named !== null && __albedo_is_record(__albedo_record)) {{
+      const __albedo_components = __albedo_record.{COMPONENTS_KEY} || {{}};
+      if (__albedo_has_own.call(__albedo_components, __albedo_named)) {{
+        __albedo_component = __albedo_components[__albedo_named]();
+      }} else {{
+        throw new Error('{INVALID_ENTRY_EXPORT_MARKER}' + entry);
+      }}
+    }} else if (__albedo_is_record(__albedo_record)) {{
       if (!__albedo_has_own.call(__albedo_record, 'default')) {{
         throw new Error('{INVALID_ENTRY_EXPORT_MARKER}' + entry);
       }}
@@ -2259,7 +2328,9 @@ globalThis.__ALBEDO_RENDER_COMPONENT = function(entry, propsJson, hostJson) {{
     // synchronous page that used an async component, which left a place in the
     // markup to fill in. Everything else keeps the fast path: a plain string
     // envelope.
-    if (globalThis.__albedo_is_thenable(__albedo_value)) {{
+    if (typeof __albedo_component === 'function' && __albedo_component.{RETURNS_MARKUP_FLAG} === true) {{
+      __albedo_value = String(__albedo_value);
+    }} else if (globalThis.__albedo_is_thenable(__albedo_value)) {{
       __albedo_value = __albedo_value.then(globalThis.__albedo_fill_async);
     }} else {{
       __albedo_value = globalThis.__albedo_fill_async(__albedo_value);
@@ -2797,19 +2868,57 @@ fn build_quickjs_module_helpers_script() -> String {
     return resolved;
   }};
 
+  // An app module's record, for `import`. `null` when what is registered under
+  // the name is not one, which `__albedo_require` answers for.
+  const __albedo_app_record = function(specifier) {{
+    let found = globalThis.__ALBEDO_MODULES[specifier];
+    if (typeof found === 'undefined') {{
+      const woken = __albedo_wake(String(specifier));
+      if (typeof woken === 'string') {{ found = globalThis.__ALBEDO_MODULES[woken]; }}
+    }}
+    return __albedo_is_record(found) ? found : null;
+  }};
   globalThis.__albedo_import_default = function(specifier) {{
     if (globalThis.__albedo_is_npm_module(specifier)) {{
       return globalThis.__albedo_require_record(specifier).default;
     }}
+    const record = __albedo_app_record(specifier);
+    if (record !== null && __albedo_has_own.call(record, 'default')) {{ return record.default; }}
     return globalThis.__albedo_require(specifier);
   }};
+  // The record, never its default: `import {{ Row }}` of a module that also has a
+  // default export is a read of `Row`.
   globalThis.__albedo_import_namespace = function(specifier) {{
     if (globalThis.__albedo_is_npm_module(specifier)) {{
       return globalThis.__albedo_require_record(specifier);
     }}
-    return globalThis.__albedo_require(specifier);
+    const record = __albedo_app_record(specifier);
+    return record !== null ? record : globalThis.__albedo_require(specifier);
   }};
   globalThis.__albedo_import_named = globalThis.__albedo_import_namespace;
+
+  // `export * from`: every name but `default`, where the module does not export
+  // it itself. A name two sources bind differently is exported from neither.
+  globalThis.__albedo_export_all = function(exports, sources) {{
+    const from = Object.create(null);
+    const clash = Object.create(null);
+    sources.forEach(function(source) {{
+      if (source === null || typeof source !== 'object' || Array.isArray(source)) {{ return; }}
+      Object.keys(source).forEach(function(name) {{
+        if (name === 'default') {{ return; }}
+        if (name in from) {{
+          if (from[name][name] !== source[name]) {{ clash[name] = true; }}
+          return;
+        }}
+        if (__albedo_has_own.call(exports, name)) {{ return; }}
+        from[name] = source;
+        Object.defineProperty(exports, name, {{
+          enumerable: true, configurable: true, get: function() {{ return source[name]; }}
+        }});
+      }});
+    }});
+    Object.keys(clash).forEach(function(name) {{ delete exports[name]; }});
+  }};
 
   // Project-relative import resolution. A compiled `import … from "../x"`
   // can't look the dependency up by its as-written source: project modules
@@ -3381,8 +3490,10 @@ if (typeof globalThis.h !== 'function') {
   globalThis.__albedo_reset_async = function() { __albedo_async_places = null; };
   // The page's markup with every place filled: the value itself when there are
   // none, a promise otherwise.
+  // What a component returns is drawn as a child is: text is text, whatever is in
+  // it, and `null` or `false` is nothing.
   globalThis.__albedo_fill_async = function(value) {
-    const html = String(value);
+    const html = String(__albedo_force_children(value));
     if (__albedo_async_places.length === 0) {
       return html;
     }
@@ -4173,6 +4284,8 @@ if (typeof globalThis.h !== 'function') {
   };
 
   globalThis.h = h;
+  // What JSX lowers to (`transforms::JSX_FACTORY`): a name an app does not use.
+  globalThis.__albedo_h = h;
 
   // The one export in the shared React host table whose implementation cannot
   // be shared: an "element" is an `AlbedoHtml` here and a vnode in the browser.
@@ -4338,54 +4451,6 @@ if (typeof globalThis.useState !== 'function') {
       return host.topics[key];
     }
     return null;
-  };
-
-  // B4 · the paint rule for a stamped scalar shared-slot read. The marker
-  // (`transforms::shared_slot_lists`) folds every anchored read through this,
-  // so what SSR writes into the holder is what a later `SlotSet` will write
-  // over it — the client applies the same table to the topic's JSON.
-  //
-  // Only anchored reads are folded, so this does not change how JSX coerces
-  // anything else. The table:
-  //
-  //   null / undefined -> ""          (matches `h`'s child skip)
-  //   string           -> the string  (unquoted — the SSR behaviour, kept)
-  //   number / boolean -> String(v)
-  //   anything else    -> JSON        (was `[object Object]`, and `123` for
-  //                                    the array [1,2,3])
-  //
-  // JSON for the object case rather than `String(v)` because the live wire
-  // carries the topic's JSON encoding: agreeing on `[object Object]` would
-  // mean shipping a value the client cannot paint back, and agreeing on
-  // anything else would mean a second encoding on the wire.
-  // `path` is the dotted projection the holder also carries as
-  // `data-albedo-slot-path`, present only for `<span>{status.state}</span>`.
-  // Walking it here rather than leaving `status.state` in the tree is what
-  // keeps an unresolved topic from throwing: `useSharedSlot` answers null for a
-  // topic this request had no value for, and `null.state` would take the route
-  // down instead of rendering empty and going live when the value arrives.
-  globalThis.__albedo_slot_text = function(value, path) {
-    if (typeof path === 'string' && path.length > 0) {
-      const segments = path.split('.');
-      for (let i = 0; i < segments.length; i++) {
-        if (value === null || typeof value !== 'object') { return ''; }
-        value = value[segments[i]];
-      }
-    }
-    if (value === null || typeof value === 'undefined') { return ''; }
-    if (typeof value === 'string') { return value; }
-    if (typeof value === 'number' || typeof value === 'boolean') { return String(value); }
-    let text;
-    try {
-      text = JSON.stringify(value);
-    } catch (err) {
-      // A cycle, or a `toJSON` that throws. A render must not die over the
-      // formatting of one text node.
-      return '';
-    }
-    // `JSON.stringify` answers `undefined` for a function or a symbol, and
-    // `String(undefined)` downstream would paint the word "undefined".
-    return typeof text === 'string' ? text : '';
   };
 
   // Server-side no-ops / pass-throughs so a component using the rest of the
@@ -4604,7 +4669,13 @@ pub(crate) fn compile_module_script_for_quickjs_with_spec(
     )?;
 
     if !transpiled.contains("export") && !transpiled.contains("import") {
-        return compile_legacy_expression_module(specifier, transpiled.as_str());
+        // An app's file always has its project path; one registered without it is
+        // a bare function whose string is the markup, by its caller's own choice.
+        return compile_legacy_expression_module(
+            specifier,
+            transpiled.as_str(),
+            stamp_module_spec.is_none(),
+        );
     }
 
     compile_exporting_module(specifier, transpiled.as_str())
@@ -4613,11 +4684,32 @@ pub(crate) fn compile_module_script_for_quickjs_with_spec(
 fn compile_legacy_expression_module(
     specifier: &str,
     expression_source: &str,
+    returns_markup: bool,
 ) -> RuntimeResult<String> {
     let expression = expression_source.trim().trim_end_matches(';');
-    let statements = vec![format!("const __albedo_default_export__ = ({expression});")];
-    let exports = vec!["__albedo_exports.default = __albedo_default_export__;".to_string()];
-    build_module_record_script(specifier, &statements, &exports)
+    // `(props, require) => …`: what draws a component passes it no `require`.
+    let mut statements = vec![
+        format!("const __albedo_expression = ({expression});"),
+        format!(
+            "const {DEFAULT_EXPORT_LOCAL} = typeof __albedo_expression === 'function' \
+             ? function(props) {{ return __albedo_expression(props, globalThis.__albedo_require); }} \
+             : __albedo_expression;"
+        ),
+    ];
+    if returns_markup {
+        statements.push(format!(
+            "if (typeof {DEFAULT_EXPORT_LOCAL} === 'function') \
+             {{ {DEFAULT_EXPORT_LOCAL}.{RETURNS_MARKUP_FLAG} = true; }}"
+        ));
+    }
+    build_module_record_script(
+        specifier,
+        &LoweredModule {
+            statements,
+            exports: vec![LoweredExport::new("default", DEFAULT_EXPORT_LOCAL)],
+            ..LoweredModule::default()
+        },
+    )
 }
 
 // Visit binding positions only: property keys and default expressions do not
@@ -4663,19 +4755,67 @@ fn collect_export_binding_names(
 
 fn compile_exporting_module(specifier: &str, source: &str) -> RuntimeResult<String> {
     let lowered = lower_module_to_statements(specifier, source, &rewrite_import_declaration)?;
-    build_module_record_script(specifier, &lowered.statements, &lowered.export_assignments)
+    build_module_record_script(specifier, &lowered)
 }
 
-/// One module body lowered to a flat list of classic-JS statements plus the
-/// export assignments that publish its bindings (and which local, if any, holds
-/// the default export). Shared by the server record wrapper
-/// ([`compile_exporting_module`]) and the Tier-C client island builder
-/// ([`compile_client_island_module`]) — the two differ only in the import
-/// policy they pass in and how they wrap the result.
+/// What an unnamed default export is held in.
+const DEFAULT_EXPORT_LOCAL: &str = "__albedo_default_export__";
+
+/// One name a module exports, and the binding in its body that holds the value.
+struct LoweredExport {
+    name: String,
+    local: String,
+}
+
+impl LoweredExport {
+    fn new(name: impl Into<String>, local: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            local: local.into(),
+        }
+    }
+}
+
+/// One module body lowered to a flat list of classic-JS statements, and what it
+/// exports. Shared by the server record wrapper ([`compile_exporting_module`])
+/// and the Tier-C client island builder ([`compile_client_island_module`]) — the
+/// two differ only in the import policy they pass in and how they wrap the
+/// result.
+#[derive(Default)]
 struct LoweredModule {
     statements: Vec<String>,
-    export_assignments: Vec<String>,
-    default_export_local: Option<String>,
+    exports: Vec<LoweredExport>,
+    /// The bindings that hold what each `export * from` source exports.
+    stars: Vec<String>,
+    /// The components the body declares, exported or not. The renderer draws
+    /// one by its file and its name ([`entry_for_component`]).
+    components: Vec<String>,
+}
+
+/// What holds a module inlined into an island.
+const INLINED_MODULE_PREFIX: &str = "__albedo_import_";
+
+impl LoweredModule {
+    /// Add what an import lowered to. Two statements that import from one file
+    /// share the one copy of it.
+    fn link(&mut self, statements: Vec<String>) {
+        for statement in statements {
+            let inlined = statement
+                .strip_prefix("const ")
+                .is_some_and(|rest| rest.starts_with(INLINED_MODULE_PREFIX));
+            if !(inlined && self.statements.contains(&statement)) {
+                self.statements.push(statement);
+            }
+        }
+    }
+
+    /// The binding `name` is exported from. A later export of a name wins.
+    fn export_local(&self, name: &str) -> Option<&str> {
+        self.exports
+            .iter()
+            .rfind(|export| export.name == name)
+            .map(|export| export.local.as_str())
+    }
 }
 
 /// A borrowed closure rather than a bare `fn` pointer, so a rewriter can CAPTURE
@@ -4688,48 +4828,74 @@ fn lower_module_to_statements(
     source: &str,
     rewrite_import: ImportRewriter<'_>,
 ) -> RuntimeResult<LoweredModule> {
+    let unsupported = |what: String| {
+        RuntimeError::load(
+            LoadErrorKind::UnsupportedSyntax,
+            format!("{what} in module '{specifier}'"),
+        )
+    };
     let module = parse_module(specifier, source)?;
     // 9.1a · computed before the walk below consumes `module.body`.
     let component_exports = crate::runtime::implied_default::exported_component_names(&module.body);
-    let mut statements = Vec::new();
-    let mut export_assignments = Vec::new();
-    let mut default_export_local: Option<String> = None;
+    let mut lowered = LoweredModule {
+        components: declared_component_names(&module.body),
+        ..LoweredModule::default()
+    };
+    // Function declarations: usable by every statement, whatever its place.
+    let mut hoisted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut self_imports = Vec::new();
+    let mut reexports = 0usize;
 
     for item in module.body {
         match item {
             ModuleItem::Stmt(stmt) => {
+                if let swc_ecma_ast::Stmt::Decl(Decl::Fn(declared)) = &stmt {
+                    hoisted.insert(declared.ident.sym.to_string());
+                }
                 let snippet = normalize_statement(slice_source(source, stmt.span(), specifier)?);
                 if !snippet.is_empty() {
-                    statements.push(snippet);
+                    lowered.statements.push(snippet);
                 }
             }
             ModuleItem::ModuleDecl(decl) => match decl {
                 ModuleDecl::ExportDefaultExpr(default_expr) => {
                     let expr_source = slice_source(source, default_expr.expr.span(), specifier)?;
-                    statements.push(format!(
-                        "const __albedo_default_export__ = ({expr_source});"
-                    ));
-                    export_assignments
-                        .push("__albedo_exports.default = __albedo_default_export__;".to_string());
-                    default_export_local = Some("__albedo_default_export__".to_string());
+                    lowered
+                        .statements
+                        .push(format!("const {DEFAULT_EXPORT_LOCAL} = ({expr_source});"));
+                    lowered
+                        .exports
+                        .push(LoweredExport::new("default", DEFAULT_EXPORT_LOCAL));
                 }
                 ModuleDecl::ExportDefaultDecl(default_decl) => {
                     let decl_source = slice_source(source, default_decl.span(), specifier)?;
-                    let default_value =
-                        strip_export_default_prefix(&decl_source).ok_or_else(|| {
-                            RuntimeError::load(
-                                LoadErrorKind::UnsupportedSyntax,
-                                format!(
-                                "unsupported default export declaration in module '{specifier}'"
-                            ),
-                            )
-                        })?;
-                    statements.push(format!(
-                        "const __albedo_default_export__ = {default_value};"
-                    ));
-                    export_assignments
-                        .push("__albedo_exports.default = __albedo_default_export__;".to_string());
-                    default_export_local = Some("__albedo_default_export__".to_string());
+                    let declared = strip_export_default_prefix(&decl_source).ok_or_else(|| {
+                        unsupported("unsupported default export declaration".into())
+                    })?;
+                    // `export default function Page` binds `Page` in the module,
+                    // for the other components of the file to use.
+                    let name = match &default_decl.decl {
+                        swc_ecma_ast::DefaultDecl::Fn(function) => {
+                            let name = function.ident.as_ref().map(|name| name.sym.to_string());
+                            hoisted.extend(name.clone());
+                            name
+                        }
+                        swc_ecma_ast::DefaultDecl::Class(class) => {
+                            class.ident.as_ref().map(|name| name.sym.to_string())
+                        }
+                        swc_ecma_ast::DefaultDecl::TsInterfaceDecl(_) => None,
+                    };
+                    if let Some(name) = name {
+                        lowered.statements.push(declared);
+                        lowered.exports.push(LoweredExport::new("default", name));
+                    } else {
+                        lowered
+                            .statements
+                            .push(format!("const {DEFAULT_EXPORT_LOCAL} = {declared};"));
+                        lowered
+                            .exports
+                            .push(LoweredExport::new("default", DEFAULT_EXPORT_LOCAL));
+                    }
                 }
                 ModuleDecl::ExportDecl(export_decl) => match export_decl.decl {
                     Decl::Fn(fn_decl) => {
@@ -4739,32 +4905,29 @@ fn lower_module_to_statements(
                             specifier,
                         )?);
                         if !decl_source.is_empty() {
-                            statements.push(decl_source);
+                            lowered.statements.push(decl_source);
                         }
-                        let export_name = fn_decl.ident.sym.to_string();
-                        let export_key = js_string_literal(&export_name, specifier)?;
-                        export_assignments
-                            .push(format!("__albedo_exports[{export_key}] = {export_name};"));
+                        let name = fn_decl.ident.sym.to_string();
+                        hoisted.insert(name.clone());
+                        lowered.exports.push(LoweredExport::new(name.clone(), name));
                     }
                     Decl::Var(var_decl) => {
                         let decl_source =
                             normalize_statement(slice_source(source, var_decl.span, specifier)?);
                         if !decl_source.is_empty() {
-                            statements.push(decl_source);
+                            lowered.statements.push(decl_source);
                         }
 
-                        let mut export_names = Vec::new();
+                        let mut names = Vec::new();
                         for decl in var_decl.decls {
                             collect_export_binding_names(
                                 &decl.name,
-                                &mut export_names,
+                                &mut names,
                                 &format!("module '{specifier}'"),
                             )?;
                         }
-                        for export_name in export_names {
-                            let export_key = js_string_literal(&export_name, specifier)?;
-                            export_assignments
-                                .push(format!("__albedo_exports[{export_key}] = {export_name};"));
+                        for name in names {
+                            lowered.exports.push(LoweredExport::new(name.clone(), name));
                         }
                     }
                     Decl::Class(class_decl) => {
@@ -4777,99 +4940,110 @@ fn lower_module_to_statements(
                             .strip_prefix("export")
                             .map(str::trim_start)
                             .ok_or_else(|| {
-                                RuntimeError::load(
-                                    LoadErrorKind::UnsupportedSyntax,
-                                    format!(
-                                        "unsupported exported class declaration in module '{specifier}'"
-                                    ),
-                                )
+                                unsupported("unsupported exported class declaration".into())
                             })?;
-                        statements.push(normalize_statement(stripped.to_string()));
-                        let export_name = class_decl.ident.sym.to_string();
-                        let export_key = js_string_literal(&export_name, specifier)?;
-                        export_assignments
-                            .push(format!("__albedo_exports[{export_key}] = {export_name};"));
+                        lowered
+                            .statements
+                            .push(normalize_statement(stripped.to_string()));
+                        let name = class_decl.ident.sym.to_string();
+                        lowered.exports.push(LoweredExport::new(name.clone(), name));
                     }
                     other => {
-                        return Err(RuntimeError::load(
-                            LoadErrorKind::UnsupportedSyntax,
-                            format!(
-                                "unsupported export declaration '{other:?}' in module '{specifier}'"
-                            ),
-                        ));
+                        return Err(unsupported(format!(
+                            "unsupported export declaration '{other:?}'"
+                        )));
                     }
                 },
                 ModuleDecl::ExportNamed(named_export) => {
-                    if named_export.src.is_some() {
-                        return Err(RuntimeError::load(
-                            LoadErrorKind::UnsupportedSyntax,
-                            format!(
-                                "re-export from external source is not supported in module '{specifier}'"
-                            ),
-                        ));
-                    }
+                    let name_of = |name: &ModuleExportName| {
+                        module_export_name_to_ident(name)
+                            .ok_or_else(|| unsupported("unsupported named export source".into()))
+                    };
+                    // `export { a as b } from "./x"` is an import nothing in this
+                    // module can see, and an export of it.
+                    let source = named_export.src;
+                    let mut imported = |lowered: &mut LoweredModule,
+                                        make: &dyn Fn(Ident) -> ImportSpecifier|
+                     -> RuntimeResult<String> {
+                        let local = format!("__albedo_reexport_{reexports}");
+                        reexports += 1;
+                        let src = source
+                            .clone()
+                            .ok_or_else(|| unsupported("unsupported named export source".into()))?;
+                        let specifier_of =
+                            make(Ident::new_no_ctxt(local.as_str().into(), DUMMY_SP));
+                        let import = import_of(src, specifier_of);
+                        lowered.link(rewrite_import(import, specifier)?);
+                        Ok(local)
+                    };
 
                     for named_specifier in named_export.specifiers {
                         match named_specifier {
                             ExportSpecifier::Named(named) => {
-                                let local = module_export_name_to_ident(&named.orig).ok_or_else(|| {
-                                    RuntimeError::load(
-                                        LoadErrorKind::UnsupportedSyntax,
-                                        format!(
-                                            "unsupported named export source in module '{specifier}'"
-                                        ),
-                                    )
-                                })?;
-                                let exported = named
-                                    .exported
-                                    .as_ref()
-                                    .and_then(module_export_name_to_ident)
-                                    .unwrap_or_else(|| local.clone());
-
-                                let export_key = js_string_literal(&exported, specifier)?;
-                                export_assignments
-                                    .push(format!("__albedo_exports[{export_key}] = {local};"));
+                                let orig = name_of(&named.orig)?;
+                                let exported = match &named.exported {
+                                    Some(name) => name_of(name)?,
+                                    None => orig.clone(),
+                                };
+                                let local = if source.is_none() {
+                                    orig
+                                } else {
+                                    imported(&mut lowered, &|local| {
+                                        if orig == "default" {
+                                            return ImportSpecifier::Default(
+                                                swc_ecma_ast::ImportDefaultSpecifier {
+                                                    span: DUMMY_SP,
+                                                    local,
+                                                },
+                                            );
+                                        }
+                                        ImportSpecifier::Named(swc_ecma_ast::ImportNamedSpecifier {
+                                            span: DUMMY_SP,
+                                            local,
+                                            imported: Some(named.orig.clone()),
+                                            is_type_only: false,
+                                        })
+                                    })?
+                                };
+                                lowered.exports.push(LoweredExport::new(exported, local));
                             }
                             ExportSpecifier::Default(default_export) => {
-                                let local = default_export.exported.sym.to_string();
-                                export_assignments
-                                    .push(format!("__albedo_exports.default = {local};"));
-                            }
-                            ExportSpecifier::Namespace(_) => {
-                                return Err(RuntimeError::load(
-                                    LoadErrorKind::UnsupportedSyntax,
-                                    format!(
-                                        "namespace exports are not supported in module '{specifier}'"
-                                    ),
+                                lowered.exports.push(LoweredExport::new(
+                                    "default",
+                                    default_export.exported.sym.to_string(),
                                 ));
+                            }
+                            ExportSpecifier::Namespace(namespace) => {
+                                let exported = name_of(&namespace.name)?;
+                                let local = imported(&mut lowered, &namespace_specifier)?;
+                                lowered.exports.push(LoweredExport::new(exported, local));
                             }
                         }
                     }
                 }
-                ModuleDecl::Import(import_decl) => {
-                    let rewritten = rewrite_import(import_decl, specifier)?;
-                    statements.extend(rewritten);
+                ModuleDecl::ExportAll(export_all) => {
+                    let local = format!("__albedo_reexport_{reexports}");
+                    reexports += 1;
+                    let import = import_of(
+                        export_all.src,
+                        namespace_specifier(Ident::new_no_ctxt(local.as_str().into(), DUMMY_SP)),
+                    );
+                    lowered.link(rewrite_import(import, specifier)?);
+                    lowered.stars.push(local);
                 }
-                unsupported => {
-                    return Err(RuntimeError::load(
-                        LoadErrorKind::UnsupportedSyntax,
-                        format!(
-                            "unsupported module declaration '{unsupported:?}' in module '{specifier}'"
-                        ),
-                    ));
+                ModuleDecl::Import(import_decl) => {
+                    if imports_itself(specifier, &import_decl.src.value) {
+                        self_imports.extend(import_decl.specifiers);
+                    } else {
+                        lowered.link(rewrite_import(import_decl, specifier)?);
+                    }
+                }
+                other => {
+                    return Err(unsupported(format!(
+                        "unsupported module declaration '{other:?}'"
+                    )));
                 }
             },
-        }
-    }
-
-    if default_export_local.is_none() {
-        // `export { X as default }` form — recover the local that the export
-        // assignment binds, so the client builder can register it.
-        for assignment in &export_assignments {
-            if let Some(rest) = assignment.strip_prefix("__albedo_exports.default = ") {
-                default_export_local = Some(rest.trim_end_matches(';').to_string());
-                break;
-            }
         }
     }
 
@@ -4882,19 +5056,139 @@ fn lower_module_to_statements(
     // whether to refuse the build. If the two ever disagreed the failure would
     // be silent in the worst direction: the build passes, then this record has
     // no `.default` and the route serves nothing.
-    if default_export_local.is_none() {
+    if lowered.export_local("default").is_none() {
         if let Some(name) = crate::runtime::implied_default::implied_default(&component_exports) {
-            let export_key = js_string_literal("default", specifier)?;
-            export_assignments.push(format!("__albedo_exports[{export_key}] = {name};"));
-            default_export_local = Some(name);
+            lowered.exports.push(LoweredExport::new("default", name));
         }
     }
 
-    Ok(LoweredModule {
-        statements,
-        export_assignments,
-        default_export_local,
+    bind_self_imports(specifier, &self_imports, &hoisted, &mut lowered)?;
+    Ok(lowered)
+}
+
+/// The components a module declares at its top level, exported or not.
+fn declared_component_names(body: &[ModuleItem]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut add = |name: &Ident| {
+        if crate::runtime::implied_default::is_component_name(&name.sym) {
+            names.push(name.sym.to_string());
+        }
+    };
+    for item in body {
+        let decl = match item {
+            ModuleItem::Stmt(swc_ecma_ast::Stmt::Decl(decl)) => decl,
+            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => &export.decl,
+            ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => {
+                if let swc_ecma_ast::DefaultDecl::Fn(function) = &export.decl {
+                    function.ident.iter().for_each(&mut add);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        match decl {
+            Decl::Fn(function) => add(&function.ident),
+            Decl::Var(var) => {
+                for declarator in &var.decls {
+                    if let Pat::Ident(name) = &declarator.name {
+                        add(&name.id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+fn namespace_specifier(local: Ident) -> ImportSpecifier {
+    ImportSpecifier::Namespace(swc_ecma_ast::ImportStarAsSpecifier {
+        span: DUMMY_SP,
+        local,
     })
+}
+
+fn import_of(src: Box<swc_ecma_ast::Str>, specifier: ImportSpecifier) -> ImportDecl {
+    ImportDecl {
+        span: DUMMY_SP,
+        specifiers: vec![specifier],
+        src,
+        type_only: false,
+        with: None,
+        phase: swc_ecma_ast::ImportPhase::Evaluation,
+    }
+}
+
+/// Whether `source`, written in `importer`, names `importer`.
+fn imports_itself(importer: &str, source: &str) -> bool {
+    if !is_relative_specifier(source) {
+        return false;
+    }
+    let Some(file) = Path::new(importer)
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    let own = resolve_project_specifier_base(importer, &format!("./{file}"));
+    let named = resolve_project_specifier_base(importer, source);
+    crate::runtime::eval::component::import_candidates(&named).contains(&own)
+}
+
+/// `import { Row as Line } from "./Table"`, in `Table`: another name for a
+/// binding the module has. There is no record to read it from yet.
+fn bind_self_imports(
+    specifier: &str,
+    imports: &[ImportSpecifier],
+    hoisted: &std::collections::HashSet<String>,
+    lowered: &mut LoweredModule,
+) -> RuntimeResult<()> {
+    let mut first = Vec::new();
+    for import in imports {
+        let (local, name) = match import {
+            ImportSpecifier::Default(import) => (&import.local.sym, "default".to_string()),
+            ImportSpecifier::Named(import) => {
+                let name = match &import.imported {
+                    Some(ModuleExportName::Ident(name)) => name.sym.to_string(),
+                    Some(ModuleExportName::Str(name)) => name.value.to_string(),
+                    None => import.local.sym.to_string(),
+                };
+                (&import.local.sym, name)
+            }
+            ImportSpecifier::Namespace(import) => {
+                let mut members = Vec::new();
+                for export in &lowered.exports {
+                    let key = js_string_literal(&export.name, specifier)?;
+                    members.push(format!("get {key}() {{ return {}; }}", export.local));
+                }
+                first.push(format!(
+                    "const {} = {{ {} }};",
+                    import.local.sym,
+                    members.join(", ")
+                ));
+                continue;
+            }
+        };
+        let target = lowered.export_local(&name).ok_or_else(|| {
+            RuntimeError::load(
+                LoadErrorKind::UnsupportedSyntax,
+                format!("'{specifier}' imports `{name}` from itself and does not export it"),
+            )
+        })?;
+        if local.as_ref() == target {
+            continue;
+        }
+        let alias = format!("const {local} = {target};");
+        // A function declaration is there from the start. A constant is not, and
+        // what uses it through this name does so when it runs.
+        if hoisted.contains(target) {
+            first.push(alias);
+        } else {
+            lowered.statements.push(alias);
+        }
+    }
+    lowered.statements.splice(0..0, first);
+    Ok(())
 }
 
 /// Resolve a relative import specifier against the module map.
@@ -4929,16 +5223,22 @@ pub(crate) fn resolve_relative_module(
         format!("{base}.jsx"),
         format!("{base}/index.ts"),
         format!("{base}/index.tsx"),
+        format!("{base}/index.js"),
+        format!("{base}/index.jsx"),
     ];
     modules
         .keys()
-        .find(|key| {
+        .filter_map(|key| {
             // A scan of `.` leaves it in its files' names; `base` has none.
             let normalized_key = key.replace('\\', "/");
             let named = normalized_key.trim_start_matches("./").replace("/./", "/");
-            candidates.contains(&named)
+            let place = candidates
+                .iter()
+                .position(|candidate| *candidate == named)?;
+            Some((place, key))
         })
-        .cloned()
+        .min()
+        .map(|(_, key)| key.clone())
 }
 
 /// Where one name imported from an npm package lives in the client chunk.
@@ -5052,7 +5352,7 @@ fn rewrite_import_for_client_with_modules(
             })?;
             let transpiled = transpile_module_source_for_quickjs(
                 &target_key,
-                target_source,
+                &without_server_code(&target_key, target_source, false),
                 None,
                 TranspileTarget::ClientIsland,
             )?;
@@ -5061,88 +5361,81 @@ fn rewrite_import_for_client_with_modules(
             };
             let lowered = lower_module_to_statements(&target_key, transpiled.as_str(), &nested)?;
 
-            // Parse `export_assignments` back into the pairs the IIFE returns.
-            //
-            // ⚠️ TWO SHAPES, and missing one is silent. A named export is
-            // emitted through `js_string_literal` as
-            //   __albedo_exports["nav"] = nav;
-            // while `default` takes the dot form
-            //   __albedo_exports.default = __albedo_default_export__;
-            // Parsing only the dot form left `returns` empty for every data
-            // module, so the IIFE emitted `return {  };`, every imported
-            // binding was `undefined`, and the island threw on first render —
-            // which looks exactly like "islands still don't work" rather than
-            // like a parsing bug two layers down.
-            let mut returns = Vec::new();
-            for assignment in &lowered.export_assignments {
-                let Some(rest) = assignment.strip_prefix("__albedo_exports") else {
-                    continue;
-                };
-                let Some((key_part, local)) = rest.split_once(" = ") else {
-                    continue;
-                };
-                let key = key_part.trim();
-                let name = if let Some(bracketed) = key.strip_prefix('[') {
-                    // `["nav"]` → `nav`
-                    bracketed
-                        .trim_end_matches(']')
-                        .trim()
-                        .trim_matches(|c| c == '"' || c == '\'')
-                        .to_string()
-                } else {
-                    key.trim_start_matches('.').to_string()
-                };
-                if name.is_empty() {
-                    continue;
+            let named = |import: &ImportSpecifier| match import {
+                ImportSpecifier::Default(_) => Some("default".to_string()),
+                ImportSpecifier::Named(import) => Some(match &import.imported {
+                    Some(ModuleExportName::Ident(name)) => name.sym.to_string(),
+                    Some(ModuleExportName::Str(name)) => name.value.to_string(),
+                    None => import.local.sym.to_string(),
+                }),
+                ImportSpecifier::Namespace(_) => None,
+            };
+            let is_json = crate::json_module::is_json_module(&target_key);
+            // The names an `export *` source brings are known where it runs.
+            if !is_json && lowered.stars.is_empty() {
+                for name in import_decl.specifiers.iter().filter_map(named) {
+                    if lowered.export_local(&name).is_none() {
+                        return Err(RuntimeError::load(
+                            LoadErrorKind::UnsupportedSyntax,
+                            format!(
+                                "Tier-C client island '{specifier}' imports `{name}` from \
+                                 '{import_source}', which does not export it"
+                            ),
+                        ));
+                    }
                 }
-                returns.push((name, local.trim_end_matches(';').trim().to_string()));
-            }
-            if returns.is_empty() {
-                return Err(RuntimeError::load(
-                    LoadErrorKind::UnsupportedSyntax,
-                    format!(
-                        "Tier-C client island '{specifier}' imports '{import_source}', but no \
-                         exports could be lifted from that module — the island would receive \
-                         `undefined` for every imported binding"
-                    ),
-                ));
             }
 
             let slot = format!(
-                "__albedo_import_{:x}",
-                fnv1a_32(format!("{specifier}:{import_source}").as_bytes())
+                "{INLINED_MODULE_PREFIX}{:x}",
+                fnv1a_32(format!("{specifier}:{target_key}").as_bytes())
             );
             let body = lowered.statements.join("\n");
-            let return_obj = returns
-                .iter()
-                .map(|(name, local)| format!("{name}: {local}"))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let mut own = Vec::with_capacity(lowered.exports.len());
+            for export in &lowered.exports {
+                own.push(format!(
+                    "{}: {}",
+                    js_string_literal(&export.name, specifier)?,
+                    export.local
+                ));
+            }
+            let own = format!("{{ {} }}", own.join(", "));
+            // A `.json` file's keys are named exports, as a bundler has it.
+            let exported = if is_json {
+                format!(
+                    "Object.assign({{}}, {DEFAULT_EXPORT_LOCAL}, {{ default: {DEFAULT_EXPORT_LOCAL} }})"
+                )
+            } else if lowered.stars.is_empty() {
+                own
+            } else {
+                // Everything but their defaults; this module's own come last.
+                let stars: Vec<String> = lowered
+                    .stars
+                    .iter()
+                    .map(|star| format!("Object.assign({{}}, {star}, {{ default: undefined }})"))
+                    .collect();
+                format!("Object.assign({}, {own})", stars.join(", "))
+            };
 
+            // Written once however many statements import from the file: see
+            // `LoweredModule::link`.
             let mut out = vec![format!(
-                "const {slot} = (function(){{\n{body}\nreturn {{ {return_obj} }};\n}})();"
+                "const {slot} = (function(){{\n{body}\nreturn {exported};\n}})();"
             )];
 
             // Bind each local name the island actually imported.
             for spec in &import_decl.specifiers {
-                match spec {
-                    ImportSpecifier::Named(named) => {
-                        let exported = match &named.imported {
-                            Some(ModuleExportName::Ident(id)) => id.sym.to_string(),
-                            Some(ModuleExportName::Str(s)) => s.value.to_string(),
-                            None => named.local.sym.to_string(),
-                        };
-                        out.push(format!("const {} = {slot}.{exported};", named.local.sym));
+                let local = match spec {
+                    ImportSpecifier::Named(import) => &import.local.sym,
+                    ImportSpecifier::Default(import) => &import.local.sym,
+                    ImportSpecifier::Namespace(import) => &import.local.sym,
+                };
+                match named(spec) {
+                    Some(name) => {
+                        let key = js_string_literal(&name, specifier)?;
+                        out.push(format!("const {local} = {slot}[{key}];"));
                     }
-                    ImportSpecifier::Default(default_spec) => {
-                        out.push(format!(
-                            "const {} = {slot}.default;",
-                            default_spec.local.sym
-                        ));
-                    }
-                    ImportSpecifier::Namespace(ns) => {
-                        out.push(format!("const {} = {slot};", ns.local.sym));
-                    }
+                    None => out.push(format!("const {local} = {slot};")),
                 }
             }
             return Ok(out);
@@ -5308,20 +5601,24 @@ pub fn compile_client_island_module_with_modules(
 /// specifier is refused, which is exactly the pre-Phase-2 behaviour — so every
 /// caller that has no chunk pipeline keeps working unchanged, and the ones that
 /// do get npm by passing one more argument.
+///
+/// `entry` is the island's module, or one component of it
+/// ([`entry_for_component`]).
 pub fn compile_client_island_module_with_npm(
-    specifier: &str,
+    entry: &str,
     source: &str,
     component_id: u64,
     modules: &HashMap<String, String>,
     npm: &ClientNpmBindings,
 ) -> RuntimeResult<String> {
-    let normalized = source.trim_start_matches('\u{feff}');
+    let (specifier, component) = split_entry(entry);
+    let source = without_server_code(specifier, source, true);
     // `None`: an island's markup is produced by the browser runtime, which has
     // no `__albedo_stable_id` — stamping here would be a ReferenceError on the
     // island's first render.
     let transpiled = transpile_module_source_for_quickjs(
         specifier,
-        normalized,
+        &source,
         None,
         TranspileTarget::ClientIsland,
     )?;
@@ -5331,9 +5628,9 @@ pub fn compile_client_island_module_with_npm(
         // the default export.
         let expr = transpiled.trim().trim_end_matches(';');
         LoweredModule {
-            statements: vec![format!("const __albedo_default_export__ = ({expr});")],
-            export_assignments: Vec::new(),
-            default_export_local: Some("__albedo_default_export__".to_string()),
+            statements: vec![format!("const {DEFAULT_EXPORT_LOCAL} = ({expr});")],
+            exports: vec![LoweredExport::new("default", DEFAULT_EXPORT_LOCAL)],
+            ..LoweredModule::default()
         }
     } else {
         {
@@ -5344,10 +5641,23 @@ pub fn compile_client_island_module_with_npm(
         }
     };
 
-    let default_local = lowered.default_export_local.ok_or_else(|| {
+    let default_local = match component {
+        Some(name) => lowered
+            .components
+            .iter()
+            .any(|declared| declared == name)
+            .then_some(name),
+        None => lowered.export_local("default"),
+    }
+    .ok_or_else(|| {
         RuntimeError::load(
             LoadErrorKind::UnsupportedSyntax,
-            format!("Tier-C client island '{specifier}' has no default export to hydrate"),
+            match component {
+                Some(name) => format!("'{specifier}' declares no component `{name}` to hydrate"),
+                None => {
+                    format!("Tier-C client island '{specifier}' has no default export to hydrate")
+                }
+            },
         )
     })?;
 
@@ -5585,13 +5895,99 @@ pub(crate) fn island_record_helpers() -> String {
     .replace("@MISSING@", MODULE_MISSING_MARKER)
 }
 
-/// The page's live values, as React islands read them: seeded from the request
+/// How a shared value is written as text. One copy, run by the server that draws
+/// it and by an island that draws it again in the browser.
+const SLOT_TEXT_RULE: &str = r#"
+(function(globalThis) {
+  // B4 · the paint rule for a stamped scalar shared-slot read. The marker
+  // (`transforms::shared_slot_lists`) folds every anchored read through this,
+  // so what SSR writes into the holder is what a later `SlotSet` will write
+  // over it — the client applies the same table to the topic's JSON.
+  //
+  // Only anchored reads are folded, so this does not change how JSX coerces
+  // anything else. The table:
+  //
+  //   null / undefined -> ""          (matches `h`'s child skip)
+  //   string           -> the string  (unquoted — the SSR behaviour, kept)
+  //   number / boolean -> String(v)
+  //   anything else    -> JSON        (was `[object Object]`, and `123` for
+  //                                    the array [1,2,3])
+  //
+  // JSON for the object case rather than `String(v)` because the live wire
+  // carries the topic's JSON encoding: agreeing on `[object Object]` would
+  // mean shipping a value the client cannot paint back, and agreeing on
+  // anything else would mean a second encoding on the wire.
+  // `path` is the dotted projection the holder also carries as
+  // `data-albedo-slot-path`, present only for `<span>{status.state}</span>`.
+  // Walking it here rather than leaving `status.state` in the tree is what
+  // keeps an unresolved topic from throwing: `useSharedSlot` answers null for a
+  // topic this request had no value for, and `null.state` would take the route
+  // down instead of rendering empty and going live when the value arrives.
+  globalThis.__albedo_slot_text = function(value, path) {
+    if (typeof path === 'string' && path.length > 0) {
+      const segments = path.split('.');
+      for (let i = 0; i < segments.length; i++) {
+        if (value === null || typeof value !== 'object') { return ''; }
+        value = value[segments[i]];
+      }
+    }
+    if (value === null || typeof value === 'undefined') { return ''; }
+    if (typeof value === 'string') { return value; }
+    if (typeof value === 'number' || typeof value === 'boolean') { return String(value); }
+    let text;
+    try {
+      text = JSON.stringify(value);
+    } catch (err) {
+      // A cycle, or a `toJSON` that throws. A render must not die over the
+      // formatting of one text node.
+      return '';
+    }
+    // `JSON.stringify` answers `undefined` for a function or a symbol, and
+    // `String(undefined)` downstream would paint the word "undefined".
+    return typeof text === 'string' ? text : '';
+  };
+
+  // The text of a holder with more in it than one value, by the parts it carries
+  // as `data-albedo-slot-text`. `slotFillText` in `albedo-runtime.js` is the same
+  // function. `false` is nothing and a list is its items, as they are in JSX.
+  const __albedo_fill_one = function(value) {
+    if (value === false) { return ''; }
+    if (Array.isArray(value)) { return value.map(__albedo_fill_one).join(''); }
+    return globalThis.__albedo_slot_text(value);
+  };
+  globalThis.__albedo_slot_fill = function(topic, parts) {
+    return JSON.parse(parts).map(function(part) {
+      if (typeof part === 'string') { return part; }
+      let value = topic;
+      const path = part.p ? part.p.split('.') : [];
+      for (let i = 0; i < path.length; i++) {
+        value = value === null || typeof value !== 'object' ? undefined : value[path[i]];
+      }
+      if ('or' in part) { value = value || part.or; }
+      if ('nn' in part) { value = value ?? part.nn; }
+      return __albedo_fill_one(value);
+    }).join('');
+  };
+})(globalThis);
+"#;
+
+/// The URL of what a page loads beside `client.js` when an island on it reads a
+/// shared value.
+pub const LIVE_RUNTIME_URL: &str = "/_albedo/live.js";
+
+/// Everything served at [`LIVE_RUNTIME_URL`].
+#[must_use]
+pub fn build_live_runtime_script() -> String {
+    format!("{LIVE_STORE}{SLOT_TEXT_RULE}")
+}
+
+/// The page's live values, as its islands read them: seeded from the request
 /// that drew the page, kept current by what its live lane brings.
 ///
 /// A message is `{v, all}` — the value and the stamp that names it — or
 /// `{v, from, at, del, rows}`, a splice of the value named `from`. One that does
 /// not follow what is held is not applied: the page is read again.
-pub(crate) const REACT_LIVE_STORE: &str = r#"
+pub(crate) const LIVE_STORE: &str = r#"
 (function(g) {
   if (g.__albedo_live) { return; }
   var table = function() { return Object.create(null); };
@@ -5941,7 +6337,7 @@ fn react_realm_fragments() -> Rc<Vec<PreludeFragment>> {
             PreludeFragment::new(
                 "the React realm's linker",
                 format!(
-                    "{}\n{}\n{REACT_LIVE_STORE}",
+                    "{}\n{}\n{LIVE_STORE}",
                     npm_record_linker_script(),
                     island_record_helpers()
                 ),
@@ -6304,6 +6700,9 @@ fn transpile_module_source_for_quickjs(
         // Runs after the list pass so a list container is already stamped and
         // the scalar marker skips it.
         crate::transforms::shared_slot_lists::mark_shared_slot_scalars(&mut module);
+        // An island runs the same rule in the browser, over text the server drew
+        // with it.
+        crate::transforms::shared_slot_lists::mark_shared_slot_texts(&mut module);
 
         // PRISM · fold `useSharedSlot`'s topic argument to something this engine
         // can evaluate. The shim stringifies whatever it is handed, and an
@@ -6311,7 +6710,19 @@ fn transpile_module_source_for_quickjs(
         // pure-Rust interpreter never evaluates the call at all, so without this
         // the two engines disagree. A string-literal topic is left untouched,
         // which is every app that exists today.
-        crate::transforms::shared_slots::rewrite_shared_slot_topic_args(&mut module);
+        //
+        // An island shares its page's store with the others, so it asks by what is
+        // read: two components may give one name to different reads.
+        match target {
+            TranspileTarget::Server => {
+                crate::transforms::shared_slots::rewrite_shared_slot_topic_args(&mut module);
+            }
+            TranspileTarget::ClientIsland => {
+                crate::transforms::shared_slots::rewrite_shared_slot_topic_args_by_read(
+                    &mut module,
+                );
+            }
+        }
 
         // Stamp `data-albedo-id` so the markup this engine renders is
         // addressable by the opcode frame built against the same component.
@@ -6327,8 +6738,8 @@ fn transpile_module_source_for_quickjs(
 
         let jsx_options = JsxOptions {
             runtime: Some(JsxRuntime::Classic),
-            pragma: Some("h".to_string()),
-            pragma_frag: Some("h.Fragment".to_string()),
+            pragma: Some(crate::transforms::JSX_FACTORY.to_string()),
+            pragma_frag: Some(format!("{}.Fragment", crate::transforms::JSX_FACTORY)),
             development: Some(false),
             ..JsxOptions::default()
         };
@@ -6495,11 +6906,7 @@ fn emit_module_source(
     })
 }
 
-fn build_module_record_script(
-    specifier: &str,
-    statements: &[String],
-    export_assignments: &[String],
-) -> RuntimeResult<String> {
+fn build_module_record_script(specifier: &str, lowered: &LoweredModule) -> RuntimeResult<String> {
     let escaped_specifier = js_string_literal(specifier, specifier)?;
 
     let mut script = String::new();
@@ -6509,7 +6916,7 @@ fn build_module_record_script(
         "  Object.defineProperty(__albedo_exports, \"{MODULE_RECORD_FLAG}\", {{ value: true, enumerable: false }});\n"
     ));
 
-    for statement in statements {
+    for statement in &lowered.statements {
         if statement.trim().is_empty() {
             continue;
         }
@@ -6520,12 +6927,42 @@ fn build_module_record_script(
         }
     }
 
-    for export in export_assignments {
-        script.push_str("  ");
-        script.push_str(export);
-        if !export.ends_with('\n') {
-            script.push('\n');
+    for export in &lowered.exports {
+        let LoweredExport { name, local } = export;
+        if name == "default" {
+            script.push_str(&format!("  __albedo_exports.default = {local};\n"));
+        } else {
+            let key = js_string_literal(name, specifier)?;
+            script.push_str(&format!("  __albedo_exports[{key}] = {local};\n"));
         }
+    }
+    if crate::json_module::is_json_module(specifier) {
+        script.push_str(&format!(
+            "  __albedo_export_all(__albedo_exports, [{DEFAULT_EXPORT_LOCAL}]);\n"
+        ));
+    }
+    if !lowered.stars.is_empty() {
+        script.push_str(&format!(
+            "  __albedo_export_all(__albedo_exports, [{}]);\n",
+            lowered.stars.join(", ")
+        ));
+    }
+
+    // Reached by name only where the file's default is not the component meant.
+    let only_default = matches!(
+        lowered.components.as_slice(),
+        [only] if lowered.export_local("default") == Some(only)
+    );
+    if !lowered.components.is_empty() && !only_default {
+        let mut components = Vec::with_capacity(lowered.components.len());
+        for name in &lowered.components {
+            let key = js_string_literal(name, specifier)?;
+            components.push(format!("{key}: function() {{ return {name}; }}"));
+        }
+        script.push_str(&format!(
+            "  Object.defineProperty(__albedo_exports, \"{COMPONENTS_KEY}\", {{ value: {{ {} }}, enumerable: false }});\n",
+            components.join(", ")
+        ));
     }
 
     script.push_str(&format!(
@@ -6717,7 +7154,7 @@ fn rewrite_import_declaration(
 /// every other shape (bare npm specifier, already-branched framework import) is
 /// looked up verbatim.
 fn is_relative_specifier(source: &str) -> bool {
-    source.starts_with("./") || source.starts_with("../")
+    source.starts_with("./") || source.starts_with("../") || source == "." || source == ".."
 }
 
 /// Collapse a relative import against the importing module's path into a stable,
@@ -6940,7 +7377,14 @@ fn map_render_error(entry: &str, message: &str) -> RuntimeError {
     if let Some(entry_module) = extract_marker_payload(message, INVALID_ENTRY_EXPORT_MARKER) {
         return RuntimeError::load(
             LoadErrorKind::InvalidEntryExport,
-            format!("invalid entry export for '{entry_module}': expected a default export"),
+            match entry_module.rsplit_once(COMPONENT_MARK) {
+                Some((module, name)) => {
+                    format!("invalid entry export for '{module}': it declares no `{name}`")
+                }
+                None => {
+                    format!("invalid entry export for '{entry_module}': expected a default export")
+                }
+            },
         );
     }
 
@@ -7220,7 +7664,7 @@ mod tests {
 
         let compiled = compile_module_script_for_quickjs("routes/index.tsx", source).unwrap();
         assert!(
-            compiled.contains(r#"__albedo_exports["default"] = Home;"#),
+            compiled.contains("__albedo_exports.default = Home;"),
             "QuickJS lowering did not bind the named export as default:\n{compiled}"
         );
 
@@ -9232,6 +9676,111 @@ mod tests {
             scalar.html,
             "<span data-albedo-slot=\"ops\" data-albedo-slot-path=\"state\"></span>"
         );
+    }
+
+    /// Text around a shared value, and a value with a default, are drawn whole
+    /// and carry what the browser needs to draw them again.
+    #[test]
+    fn text_with_a_shared_value_in_it_is_drawn_by_a_rule_the_browser_has() {
+        use super::QuickJsEngine;
+        use crate::runtime::engine::{BootstrapPayload, RuntimeEngine};
+
+        let mut engine = QuickJsEngine::new();
+        engine
+            .init(&BootstrapPayload::default())
+            .expect("engine init");
+        let draw = |engine: &mut QuickJsEngine, body: &str, seed: &str| {
+            engine
+                .load_module(
+                    "routes/t.tsx",
+                    &format!(
+                        "import {{ useSharedSlot }} from \"albedo\";\nexport default function T({{ of }}) {{ {body} }}"
+                    ),
+                )
+                .expect("loads");
+            engine
+                .render_component_with_host(
+                    "routes/t.tsx",
+                    r#"{"of":"x"}"#,
+                    &format!(r#"{{"shared":{{"t":{seed}}}}}"#),
+                )
+                .expect("renders")
+                .html
+        };
+        let text_of = |html: &str| {
+            html.split_once('>')
+                .and_then(|(_, rest)| rest.rsplit_once("</"))
+                .expect("one element")
+                .0
+                .to_string()
+        };
+
+        let read = "const n = useSharedSlot(\"t\");";
+        for (body, seed, text) in [
+            (format!("{read} return <p>now {{n}}</p>;"), "7", "now 7"),
+            (format!("{read} return <p>now {{n}}</p>;"), "null", "now "),
+            (format!("{read} return <p>now {{n}}</p>;"), "false", "now "),
+            (
+                format!("{read} return <p>now {{n}}</p>;"),
+                r#""<b>""#,
+                "now &lt;b&gt;",
+            ),
+            (
+                format!("{read} return <p>all {{n}}</p>;"),
+                r#"["a","b"]"#,
+                "all ab",
+            ),
+            (format!("{read} return <p>{{n || 0}}</p>;"), "null", "0"),
+            (format!("{read} return <p>{{n || 0}}</p>;"), "7", "7"),
+            (format!("{read} return <p>{{n ?? \"none\"}}</p>;"), "0", "0"),
+            (
+                format!("{read} return <p>{{n ?? \"none\"}}</p>;"),
+                "null",
+                "none",
+            ),
+            (
+                format!("{read} return <p>\"a\\\\b\" &amp;amp; {{'\\n'}}{{n}}</p>;"),
+                "7",
+                "\"a\\\\b\" &amp;amp; \n7",
+            ),
+            (
+                "const n = useSharedSlot(\"t\") || 0; return <b>{n}</b>;".to_string(),
+                "null",
+                "0",
+            ),
+            (
+                format!("{read} return <p>\n  now&nbsp;{{n}} left,\n  hurry\n</p>;"),
+                "7",
+                "now\u{a0}7 left, hurry",
+            ),
+            (
+                format!("{read} return <p>{{n.done}} of {{n.all}}</p>;"),
+                r#"{"done":2,"all":5}"#,
+                "2 of 5",
+            ),
+            // Not there yet: drawn without it, where this used to throw.
+            (
+                format!("{read} return <p>{{n.done}} of {{n.all}}</p>;"),
+                "null",
+                " of ",
+            ),
+        ] {
+            let html = draw(&mut engine, &body, seed);
+            assert_eq!(text_of(&html), text, "{body} with {seed}: {html}");
+            assert!(html.contains("data-albedo-slot=\"t\""), "{body}: {html}");
+            assert!(html.contains("data-albedo-slot-text="), "{body}: {html}");
+        }
+
+        // Something else is in there that the browser cannot draw again.
+        for body in [
+            format!("{read} return <p>{{of}} {{n}}</p>;"),
+            format!("{read} return <p>now {{n}} <b>x</b></p>;"),
+            format!("{read} const m = useSharedSlot(\"u\"); return <p>{{n}} of {{m}}</p>;"),
+            format!("{read} return <p>{{n + 1}}</p>;"),
+        ] {
+            let html = draw(&mut engine, &body, "7");
+            assert!(!html.contains("data-albedo-slot"), "{body}: {html}");
+        }
     }
 
     /// `key` is React's reconciliation identity, not a valid raw HTML attribute

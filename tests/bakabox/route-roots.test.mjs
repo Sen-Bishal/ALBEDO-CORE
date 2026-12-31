@@ -1087,3 +1087,57 @@ test('review round 3: forgetting one region leaves outside listeners and shared 
   assert.deepEqual([...vm.nodes.keys()], [862]);
   assert.deepEqual([...vm.pending.keys()], [2]);
 });
+
+// ── one component used more than once ────────────────────────────────
+
+test('a root past the ones the payload lists is woken with the props on it', () => {
+  const doc = new FakeDocument();
+  globalThis.document = doc;
+  const main = doc.body.appendChild(doc.createElement('main'));
+  const roots = ['x', 'y', 'z'].map((label) => {
+    const el = main.appendChild(islandRoot(doc, 7, label));
+    el.setAttribute('data-albedo-props', JSON.stringify({ label }));
+    return el;
+  });
+  const woken = [];
+  globalThis.__ALBEDO_HYDRATE_ISLAND = (island) => woken.push(island.target);
+  doc.body.appendChild(payloadBlock(doc, [
+    { component_id: 7, module_path: 'a.tsx', trigger: 'idle', props: { label: 'z' } },
+  ]));
+  (0, eval)(asset('albedo-island-roots.js'));
+  idle();
+  assert.deepEqual(woken, roots);
+});
+
+test('copies of a server component are bound and painted alike, and forgotten with their region', () => {
+  const doc = new FakeDocument();
+  const parts = [0, 1].map(() => {
+    const part = doc.body.appendChild(doc.createElement('section'));
+    const button = part.appendChild(doc.createElement('button'));
+    button.setAttribute('data-albedo-id', '5');
+    button.isConnected = true;
+    const text = part.appendChild(doc.createElement('i'));
+    text.setAttribute('data-albedo-id', '6');
+    text.isConnected = true;
+    return { part, button, text };
+  });
+  const clicks = [];
+  const bakabox = new Bakabox({ document: doc, eventDispatcher: (proxyId) => clicks.push(proxyId) });
+  bakabox.seedNodesFromDocument();
+  bakabox.events.set(1, 'click');
+  // Each copy sends a frame, and both name the same elements.
+  for (let copy = 0; copy < 2; copy++) {
+    bakabox.applyInstruction({ op: 'BindEvent', stableId: 5, eventId: 1, proxyId: 9 });
+    bakabox.applyInstruction({ op: 'SetTextRef', stableId: 6, slotId: 3 });
+  }
+  for (const { button } of parts) button.dispatch('click');
+  assert.deepEqual(clicks, [9, 9], 'one call per click, on either copy');
+  bakabox.applyInstruction({ op: 'SlotSet', slotId: 3, value: new TextEncoder().encode('4') });
+  assert.deepEqual(parts.map(({ text }) => text.textContent), ['4', '4']);
+
+  bakabox.forgetRegion(parts[1].part);
+  assert.equal(parts[1].button.listenerCount(), 0);
+  assert.equal(parts[0].button.listenerCount(), 1);
+  bakabox.applyInstruction({ op: 'SlotSet', slotId: 3, value: new TextEncoder().encode('5') });
+  assert.deepEqual(parts.map(({ text }) => text.textContent), ['5', '4']);
+});

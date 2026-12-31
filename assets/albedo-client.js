@@ -3,7 +3,7 @@
 //
 // This is the browser mirror of the SSR `h` builtin in
 // `src/runtime/quickjs_engine.rs`. Tier-C components are transpiled with the
-// SAME JSX pragma (`h` / `h.Fragment`, see `jsx_options.pragma` in
+// SAME JSX pragma (`__albedo_h` / `__albedo_h.Fragment`, see `jsx_options.pragma` in
 // quickjs_engine.rs), so one transpiled module runs on both sides — but the
 // two `h`s do opposite things:
 //
@@ -21,7 +21,7 @@
 //      what changed. No server round-trip — the whole update is local.
 //
 // The runtime installs itself on `globalThis` (classic script, no module
-// graph): `globalThis.h` so transpiled component code resolves its pragma, and
+// graph): `globalThis.__albedo_h` so transpiled component code resolves its pragma, and
 // `globalThis.__ALBEDO_HYDRATE_ISLAND` — the entry the ≤2KB hydration bootstrap
 // (`src/hydration/script.rs`) already calls per island on its trigger.
 //
@@ -367,6 +367,45 @@
     }
   }
 
+  // A shared value, from the page's live store (`/_albedo/live.js`, which a page
+  // loads when an island on it reads one). The first render is over markup the
+  // server drew, so it takes the value that markup was drawn from; one that has
+  // come since is taken as soon as the effects run.
+  var drawnFrom = null;
+
+  function useSharedSlot(read) {
+    var fiber = currentFiber;
+    var index = hookIndex++;
+    var topic = read === null || read === undefined ? '' : String(read);
+    var live = global.__albedo_live;
+    var cell = fiber.hooks[index];
+    var first = !cell;
+    if (first) {
+      cell = fiber.hooks[index] = { topic: '', value: null, cleanup: null, effect: null, fiber: fiber };
+    }
+    if (topic !== '' && (!live || !live.knows(topic))) {
+      if (cell.unread !== topic) {
+        cell.unread = topic;
+        reportError(new Error('useSharedSlot: nothing on this page reads "' + topic + '". Call it in a '
+          + 'component or a hook, not in a helper: a page is given what its components read'));
+      }
+      topic = '';
+    }
+    if (cell.topic !== topic) {
+      cell.topic = topic;
+      cell.effect = function () {
+        if (topic === '') { return undefined; }
+        if (live.read(topic) !== cell.value) { enqueue(fiber); }
+        return live.subscribe(topic)(function () { enqueue(fiber); });
+      };
+      pendingEffects.push(cell);
+    }
+    cell.value = topic === '' ? null
+      : first && drawnFrom && topic in drawnFrom ? drawnFrom[topic]
+        : live.read(topic);
+    return cell.value;
+  }
+
   function useRef(initial) {
     var fiber = currentFiber;
     var index = hookIndex++;
@@ -568,7 +607,9 @@
       if (fiber.unmounted) {
         continue;
       }
-      reconcile(fiber.parentDom, fiber, fiber.vnode);
+      // An island that drew nothing has no node to say where it is.
+      var after = fiber.after && fiber.after.parentNode === fiber.parentDom ? fiber.after : null;
+      reconcile(fiber.parentDom, fiber, fiber.vnode, after);
     }
     runEffects();
   }
@@ -1513,7 +1554,9 @@
     }
     // Enter the same `useId` scope the server rendered this island under.
     // `module_path` is the string it passed as `entry`.
-    beginIdScope(island.module_path || island.component_id);
+    // The second copy of an island on a page has ids of its own.
+    var copy = root.getAttribute && root.getAttribute('data-albedo-copy');
+    beginIdScope((island.module_path || island.component_id) + (copy ? '-' + copy : ''));
     // An island the server rendered for THIS request carries that request's
     // props on its root; the payload's are the boot render's, shared by every
     // visitor. Hydrating from the payload would adopt markup rendered for
@@ -1527,7 +1570,31 @@
         // Unreadable: the payload's props are the only other answer there is.
       }
     }
-    hydrateIsland(h(component, props), root);
+    var beside = liveDataOf(root);
+    drawnFrom = beside && global.__albedo_live
+      ? global.__albedo_live.seed(JSON.parse(beside.textContent)) : null;
+    try {
+      var vnode = h(component, props);
+      // A root of the page's own holds what has no element to be one.
+      if (root.getAttribute && root.getAttribute('data-albedo-held') !== null) {
+        hydrate(vnode, root);
+      } else {
+        hydrateIsland(vnode, root).after = beside;
+      }
+    } finally {
+      drawnFrom = null;
+    }
+  }
+
+  // What the server drew an island from: after its last element, so before any
+  // other island's root.
+  function liveDataOf(root) {
+    var next = root.nextElementSibling;
+    while (next && next.getAttribute && next.getAttribute('data-albedo-island') === null) {
+      if (next.getAttribute('data-albedo-live') !== null) { return next; }
+      next = next.nextElementSibling;
+    }
+    return null;
   }
 
   // T-0147 · end one mounted root: every effect's cleanup runs, a re-render
@@ -1553,6 +1620,7 @@
     Fragment: Fragment,
     useState: useState,
     useEffect: useEffect,
+    useSharedSlot: useSharedSlot,
     useRef: useRef,
     useId: useId,
     createPortal: createPortal,
@@ -1619,10 +1687,13 @@
 
   global.__albedoClient = api;
   global.h = h;
+  // What JSX lowers to (`transforms::JSX_FACTORY`): a name an app does not use.
+  global.__albedo_h = h;
   global.Link = Link;
   global.Fragment = Fragment;
   global.useState = useState;
   global.useEffect = useEffect;
+  global.useSharedSlot = useSharedSlot;
   global.useRef = useRef;
   global.useMemo = useMemo;
   global.useCallback = useCallback;

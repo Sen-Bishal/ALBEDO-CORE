@@ -50,7 +50,9 @@
     if (seeded && g.__ALBEDO_MODULES['react-app:albedo']) {
       element = g.__albedo_require_record('react-app:albedo').__albedo_seeded(seeded, element);
     }
-    var options = { identifierPrefix: island.prefix };
+    // The second copy of an island on a page has ids of its own.
+    var copy = root.getAttribute('data-albedo-copy');
+    var options = { identifierPrefix: island.prefix + (copy ? copy + '-' : '') };
     var reactRoot;
     var hasMarkup = !!root.firstChild;
     if (hasMarkup) { reactRoot = client.hydrateRoot(root, element, options); }

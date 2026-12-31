@@ -64,15 +64,17 @@ export default function C() { n = 0; return H("section", null, H(Wrap, null, __a
     same(jsx, lowered);
 }
 
-/// The ids the stamp pass puts on every host tag are numbered by evaluation order.
+/// The ids the stamp pass puts on every host tag are numbered by evaluation order,
+/// each component of a file by its own count.
 #[test]
 fn stamped_ids_are_numbered_as_before() {
     let id = r#""data-albedo-id": __albedo_stable_id("c.tsx")"#;
+    let row = r#""data-albedo-id": __albedo_stable_id("c.tsx#Row")"#;
     let jsx = r#"function Row({ r }: any) { return <tr><td>{r}</td><td><em>{r}</em></td></tr>; }
 export default function C() { return <table><tbody>{[1, 2].map((r) => <Row key={r} r={r} />)}</tbody><tfoot><tr><td>f</td></tr></tfoot></table>; }"#;
     let lowered = format!(
         r#"const H = globalThis.h;
-function Row({{ r }}) {{ return H("tr", {{ {id} }}, H("td", {{ {id} }}, r), H("td", {{ {id} }}, H("em", {{ {id} }}, r))); }}
+function Row({{ r }}) {{ return H("tr", {{ {row} }}, H("td", {{ {row} }}, r), H("td", {{ {row} }}, H("em", {{ {row} }}, r))); }}
 export default function C() {{ return H("table", {{ {id} }}, H("tbody", {{ {id} }}, [1, 2].map((r) => H(Row, {{ key: r, r: r }}))), H("tfoot", {{ {id} }}, H("tr", {{ {id} }}, H("td", {{ {id} }}, "f")))); }}"#
     );
     let compiled = render(jsx, Some("c.tsx"));

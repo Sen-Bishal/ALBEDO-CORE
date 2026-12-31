@@ -2,7 +2,7 @@
 # Install albedo on Linux.
 #
 #   curl -fsSL https://github.com/Sen-Bishal/albedo-core/releases/latest/download/install.sh | sh
-#   curl -fsSL .../install.sh | ALBEDO_VERSION=v1.1.0-rc.5 sh     # a pre-release
+#   curl -fsSL .../install.sh | ALBEDO_VERSION=v1.1.0-rc.6 sh     # a pre-release
 #
 # Downloads the archive for this machine from the release, checks it against
 # the release's SHA256SUMS, refuses on any mismatch, and puts `albedo` in

@@ -1,7 +1,9 @@
 pub mod builder;
+pub mod holes;
 pub mod metadata;
 pub mod portable_path;
 pub mod schema;
+mod uses;
 
 mod route_auth;
 pub use route_auth::validate_route_auth;
@@ -222,8 +224,17 @@ fn entry_components_for_routes(
     let mut component_ids = graph.component_ids();
     component_ids.sort_unstable_by_key(super::types::ComponentId::as_u64);
 
+    // A page is what its file exports by default, whatever the file declares
+    // beside it and whoever imports from it.
+    let is_default = |id: &ComponentId| {
+        graph
+            .get(id)
+            .is_some_and(|component| component.is_default_export)
+    };
+    component_ids.sort_by_key(|id| !is_default(id));
+
     for id in component_ids {
-        if !graph.get_dependents(&id).is_empty() {
+        if !is_default(&id) && !graph.get_dependents(&id).is_empty() {
             continue;
         }
 
